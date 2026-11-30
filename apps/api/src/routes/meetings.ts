@@ -7,6 +7,53 @@ import { broadcastTenantEvent, broadcastToMeeting } from '../realtime/gateway.js
 
 export const meetingsRouter = Router();
 
+function safeJsonArray(value: string | null | undefined): string[] {
+  try {
+    const parsed = JSON.parse(value || '[]');
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function getMeetingForNotes(meetingId: string, tenantId: string, userId: string) {
+  const meeting = rawDb.prepare(`
+    SELECT meetings.*, users.full_name as host_full_name
+    FROM meetings JOIN users ON users.id = meetings.host_id
+    WHERE (meetings.id = ? OR meetings.meeting_code = ?) AND meetings.tenant_id = ?
+  `)
+    .get(meetingId, meetingId, tenantId) as any;
+  if (!meeting) return { error: 'Meeting not found', status: 404 as const };
+  const hasAccess = meeting.host_id === userId || rawDb.prepare(
+    'SELECT 1 FROM meeting_participants WHERE meeting_id = ? AND user_id = ?'
+  ).get(meeting.id, userId);
+  if (!hasAccess) return { error: 'Only meeting participants can edit these notes.', status: 403 as const };
+  return { meeting };
+}
+
+function parseMeetingNotes(body: any) {
+  const notes = body?.notes ?? '';
+  const transcript = body?.transcript ?? '';
+  const summary = body?.summary ?? '';
+  const actionItems = body?.actionItems ?? [];
+  if (typeof notes !== 'string' || notes.length > 50000) return { error: 'Notes must be 50,000 characters or fewer.' };
+  if (typeof transcript !== 'string' || transcript.length > 100000) return { error: 'Transcript must be 100,000 characters or fewer.' };
+  if (typeof summary !== 'string' || summary.length > 20000) return { error: 'Summary must be 20,000 characters or fewer.' };
+  if (!Array.isArray(actionItems) || actionItems.length > 100 || actionItems.some((item) => typeof item !== 'string' || item.length > 1000)) {
+    return { error: 'Action items must be a list of up to 100 short text entries.' };
+  }
+  return { value: { notes, transcript, summary, actionItems: actionItems as string[] } };
+}
+
+function meetingTranscriptHasConsent(meetingId: string): boolean {
+  const counts = rawDb.prepare(`
+    SELECT COUNT(*) as total,
+      SUM(CASE WHEN transcription_consent = 1 THEN 1 ELSE 0 END) as consented
+    FROM meeting_participants WHERE meeting_id = ?
+  `).get(meetingId) as { total: number; consented: number | null };
+  return counts.total > 0 && counts.consented === counts.total;
+}
+
 meetingsRouter.use(requireAuth);
 
 /**
@@ -46,6 +93,10 @@ meetingsRouter.get('/', requirePermission(Permissions.MEETING_READ), (req: Authe
     status: m.status,
     isRecorded: Boolean(m.is_recorded),
     notes: m.notes || '',
+    transcript: m.transcript || '',
+    summary: m.summary || '',
+    actionItems: safeJsonArray(m.action_items),
+    summaryDocumentId: m.summary_document_id || null,
     startedAt: m.started_at,
     endedAt: m.ended_at,
     createdAt: m.created_at,
@@ -118,6 +169,9 @@ meetingsRouter.post('/', requirePermission(Permissions.MEETING_CREATE), (req: Au
     status: 'active',
     isRecorded: false,
     notes: '',
+    transcript: '',
+    summary: '',
+    actionItems: [],
     startedAt: now,
     createdAt: now,
     participantCount: 1,
@@ -166,6 +220,10 @@ meetingsRouter.get('/:id', requirePermission(Permissions.MEETING_READ), (req: Au
     status: meeting.status,
     isRecorded: Boolean(meeting.is_recorded),
     notes: meeting.notes || '',
+    transcript: meeting.transcript || '',
+    summary: meeting.summary || '',
+    actionItems: safeJsonArray(meeting.action_items),
+    summaryDocumentId: meeting.summary_document_id || null,
     startedAt: meeting.started_at,
     endedAt: meeting.ended_at,
     createdAt: meeting.created_at,
@@ -181,8 +239,33 @@ meetingsRouter.get('/:id', requirePermission(Permissions.MEETING_READ), (req: Au
       isCameraOff: Boolean(p.is_camera_off),
       isHandRaised: Boolean(p.is_hand_raised),
       isScreenSharing: Boolean(p.is_screen_sharing),
+      transcriptionConsent: Boolean(p.transcription_consent),
     })),
   });
+});
+
+/** Short-lived ICE credentials for active meeting participants. */
+meetingsRouter.get('/:id/ice-config', requirePermission(Permissions.MEETING_JOIN), (req: AuthenticatedRequest, res: Response) => {
+  const meeting = rawDb.prepare(
+    'SELECT id, status FROM meetings WHERE (id = ? OR meeting_code = ?) AND tenant_id = ?'
+  ).get(req.params.id, req.params.id, req.tenantId!) as { id: string; status: string } | undefined;
+  if (!meeting) return res.status(404).json({ error: 'Meeting not found' });
+  const member = rawDb.prepare(
+    'SELECT 1 FROM meeting_participants WHERE meeting_id = ? AND user_id = ? AND left_at IS NULL'
+  ).get(meeting.id, req.user!.id);
+  if (!member) return res.status(403).json({ error: 'Join the meeting before requesting media credentials.' });
+
+  const iceServers: Array<Record<string, unknown>> = [{ urls: ['stun:stun.l.google.com:19302'] }];
+  const turnUrls = (process.env.TURN_URLS || process.env.TURN_URL || '').split(',').map((url) => url.trim()).filter(Boolean);
+  const turnSecret = process.env.TURN_SHARED_SECRET;
+  if (turnUrls.length && turnSecret) {
+    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+    const username = `${expiresAt}:${req.user!.id}`;
+    const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
+    iceServers.push({ urls: turnUrls, username, credential });
+  }
+
+  return res.json({ iceServers, turnConfigured: iceServers.length > 1 });
 });
 
 /**
@@ -208,7 +291,8 @@ meetingsRouter.post('/:id/join', requirePermission(Permissions.MEETING_JOIN), (r
   if (existing) {
     rawDb.prepare(`
       UPDATE meeting_participants 
-      SET left_at = NULL, joined_at = ?, is_muted = 0, is_camera_off = 0, is_hand_raised = 0, is_screen_sharing = 0
+      SET left_at = NULL, joined_at = ?, is_muted = 0, is_camera_off = 0, is_hand_raised = 0, is_screen_sharing = 0,
+          transcription_consent = 0
       WHERE id = ?
     `).run(now, existing.id);
   } else {
@@ -230,7 +314,16 @@ meetingsRouter.post('/:id/join', requirePermission(Permissions.MEETING_JOIN), (r
     isCameraOff: false,
     isHandRaised: false,
     isScreenSharing: false,
+    transcriptionConsent: false,
   };
+
+  const resetTranscript = rawDb.prepare(`
+    UPDATE meetings SET transcript = '', summary = '', action_items = '[]'
+    WHERE id = ? AND (transcript != '' OR summary != '' OR action_items != '[]')
+  `).run(meeting.id);
+  if (Number(resetTranscript.changes) > 0) {
+    broadcastToMeeting(meeting.id, 'meeting:transcription_reset', { meetingId: meeting.id, reason: 'A new attendee joined and has not opted in.' });
+  }
 
   broadcastToMeeting(meeting.id, 'meeting:participant_joined', participantPayload);
   broadcastTenantEvent(req.tenantId!, 'meeting:updated', { meetingId: meeting.id, status: meeting.status });
@@ -303,6 +396,33 @@ meetingsRouter.patch('/:id/state', (req: AuthenticatedRequest, res: Response) =>
   return res.json(statePayload);
 });
 
+/** Each attendee records their own opt-in before local microphone transcription can begin. */
+meetingsRouter.patch('/:id/transcription-consent', (req: AuthenticatedRequest, res: Response) => {
+  if (typeof req.body?.consented !== 'boolean') return res.status(400).json({ error: 'A consent choice is required.' });
+  const meeting = rawDb.prepare('SELECT id FROM meetings WHERE (id = ? OR meeting_code = ?) AND tenant_id = ?')
+    .get(req.params.id, req.params.id, req.tenantId!) as { id: string } | undefined;
+  if (!meeting) return res.status(404).json({ error: 'Meeting not found' });
+  const participant = rawDb.prepare(
+    'SELECT id FROM meeting_participants WHERE meeting_id = ? AND user_id = ? AND left_at IS NULL'
+  ).get(meeting.id, req.user!.id) as { id: string } | undefined;
+  if (!participant) return res.status(403).json({ error: 'Only active participants can update transcription consent.' });
+
+  rawDb.prepare('UPDATE meeting_participants SET transcription_consent = ? WHERE id = ?')
+    .run(req.body.consented ? 1 : 0, participant.id);
+  let transcriptCleared = false;
+  if (!req.body.consented) {
+    const reset = rawDb.prepare(`
+      UPDATE meetings SET transcript = '', summary = '', action_items = '[]'
+      WHERE id = ? AND (transcript != '' OR summary != '' OR action_items != '[]')
+    `).run(meeting.id);
+    transcriptCleared = Number(reset.changes) > 0;
+    if (transcriptCleared) broadcastToMeeting(meeting.id, 'meeting:transcription_reset', { meetingId: meeting.id, reason: 'A participant withdrew transcription consent.' });
+  }
+  const payload = { meetingId: meeting.id, userId: req.user!.id, consented: req.body.consented };
+  broadcastToMeeting(meeting.id, 'meeting:transcription_consent', payload);
+  return res.json({ ...payload, transcriptCleared });
+});
+
 /**
  * POST /api/v1/meetings/:id/end
  * End meeting for all participants (Host or Admin only).
@@ -327,55 +447,81 @@ meetingsRouter.post('/:id/end', (req: AuthenticatedRequest, res: Response) => {
   return res.json({ message: 'Meeting ended successfully' });
 });
 
-/**
- * POST /api/v1/meetings/:id/save-notes
- * Export meeting notes & action items to Notion Knowledge Base!
- */
-meetingsRouter.post('/:id/save-notes', (req: AuthenticatedRequest, res: Response) => {
-  const { notes, spaceId } = req.body;
-  const meeting = rawDb.prepare('SELECT * FROM meetings WHERE (id = ? OR meeting_code = ?) AND tenant_id = ?')
-    .get(req.params.id, req.params.id, req.tenantId!) as any;
-
-  if (!meeting) return res.status(404).json({ error: 'Meeting not found' });
-
-  // Update meeting notes
-  rawDb.prepare('UPDATE meetings SET notes = ? WHERE id = ?').run(notes || '', meeting.id);
-
-  // Target space
-  const space = spaceId
-    ? rawDb.prepare('SELECT id FROM spaces WHERE id = ? AND tenant_id = ?').get(spaceId, req.tenantId!)
-    : rawDb.prepare('SELECT id FROM spaces WHERE tenant_id = ? ORDER BY created_at ASC LIMIT 1').get(req.tenantId!);
-
-  if (!space) return res.status(400).json({ error: 'No space available to save meeting notes' });
-
-  const targetSpaceId = (space as any).id;
-  const docId = crypto.randomUUID();
-  const now = new Date().toISOString();
-
-  const blocks = [
-    { id: 'b1', type: 'h1', content: `Meeting Notes: ${meeting.title}` },
-    { id: 'b2', type: 'callout', content: `Session held on ${new Date().toLocaleDateString()} with meeting code ${meeting.meeting_code}. Hosted by ${req.user!.fullName}.` },
-    { id: 'b3', type: 'h2', content: 'Discussion & Minutes' },
-    { id: 'b4', type: 'paragraph', content: notes || 'No written discussion notes captured.' },
-    { id: 'b5', type: 'h2', content: 'Action Items' },
-    { id: 'b6', type: 'checklist', content: 'Review action items generated during session', checked: false },
-  ];
+/** Persist live notes and a generated draft recap without publishing a document. */
+meetingsRouter.patch('/:id/notes', (req: AuthenticatedRequest, res: Response) => {
+  const access = getMeetingForNotes(req.params.id, req.tenantId!, req.user!.id);
+  if (!('meeting' in access)) return res.status(access.status).json({ error: access.error });
+  const parsed = parseMeetingNotes(req.body);
+  if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+  if (parsed.value.transcript.trim() && !meetingTranscriptHasConsent(access.meeting.id)) {
+    return res.status(403).json({ error: 'All meeting participants must opt in before a transcript can be saved.' });
+  }
 
   rawDb.prepare(`
-    INSERT INTO documents (
-      id, tenant_id, space_id, title, icon, status, blocks, version_number,
-      is_private, created_by_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '📝', 'draft', ?, 1, 0, ?, ?, ?)
-  `).run(
-    docId,
-    req.tenantId!,
-    targetSpaceId,
-    `Meeting Summary - ${meeting.title}`,
-    JSON.stringify(blocks),
-    req.user!.id,
-    now,
-    now
-  );
+    UPDATE meetings SET notes = ?, transcript = ?, summary = ?, action_items = ? WHERE id = ?
+  `).run(parsed.value.notes, parsed.value.transcript, parsed.value.summary, JSON.stringify(parsed.value.actionItems), access.meeting.id);
 
-  return res.json({ message: 'Meeting notes published as a Notion document!', documentId: docId });
+  return res.json({ message: 'Meeting notes saved.', savedAt: new Date().toISOString() });
+});
+
+/** Publish the latest recap to the meeting's Knowledge Base space. */
+meetingsRouter.post('/:id/save-notes', (req: AuthenticatedRequest, res: Response) => {
+  const access = getMeetingForNotes(req.params.id, req.tenantId!, req.user!.id);
+  if (!('meeting' in access)) return res.status(access.status).json({ error: access.error });
+  const parsed = parseMeetingNotes(req.body);
+  if ('error' in parsed) return res.status(400).json({ error: parsed.error });
+  const { meeting } = access;
+  const { notes, transcript, summary, actionItems } = parsed.value;
+  if (transcript.trim() && !meetingTranscriptHasConsent(meeting.id)) {
+    return res.status(403).json({ error: 'All meeting participants must opt in before a transcript can be published.' });
+  }
+
+  const space = req.body?.spaceId
+    ? rawDb.prepare('SELECT id FROM spaces WHERE id = ? AND tenant_id = ?').get(req.body.spaceId, req.tenantId!)
+    : rawDb.prepare('SELECT id FROM spaces WHERE tenant_id = ? ORDER BY created_at ASC LIMIT 1').get(req.tenantId!);
+  if (!space) return res.status(400).json({ error: 'No Knowledge Base space is available for this workspace.' });
+
+  const now = new Date().toISOString();
+  const blocks = [
+    { id: 'meeting-summary', type: 'h1', content: `Meeting Summary — ${meeting.title}` },
+    { id: 'meeting-details', type: 'callout', content: `Session held on ${meeting.started_at ? new Date(meeting.started_at).toLocaleString() : new Date(meeting.created_at).toLocaleString()}. Meeting code ${meeting.meeting_code}. Hosted by ${meeting.host_full_name}.` },
+    { id: 'summary-heading', type: 'h2', content: 'Summary' },
+    { id: 'summary-content', type: 'paragraph', content: summary || 'No recap has been generated yet.' },
+    { id: 'discussion-heading', type: 'h2', content: 'Discussion & Notes' },
+    { id: 'discussion-content', type: 'paragraph', content: notes || 'No written discussion notes captured.' },
+    ...(transcript ? [
+      { id: 'transcript-heading', type: 'h2', content: 'Transcript' },
+      { id: 'transcript-content', type: 'paragraph', content: transcript },
+    ] : []),
+    { id: 'actions-heading', type: 'h2', content: 'Action Items' },
+    ...(actionItems.length
+      ? actionItems.map((content, index) => ({ id: `action-${index + 1}`, type: 'checklist', content, checked: false }))
+      : [{ id: 'action-empty', type: 'paragraph', content: 'No action items captured.' }]),
+  ];
+
+  let documentId = meeting.summary_document_id as string | null;
+  const existingDoc = documentId
+    ? rawDb.prepare('SELECT id FROM documents WHERE id = ? AND tenant_id = ?').get(documentId, req.tenantId!)
+    : undefined;
+
+  if (existingDoc) {
+    rawDb.prepare(`
+      UPDATE documents SET space_id = ?, title = ?, blocks = ?, version_number = version_number + 1, updated_at = ?
+      WHERE id = ? AND tenant_id = ?
+    `).run((space as any).id, `Meeting Summary - ${meeting.title}`, JSON.stringify(blocks), now, documentId, req.tenantId!);
+  } else {
+    documentId = crypto.randomUUID();
+    rawDb.prepare(`
+      INSERT INTO documents (
+        id, tenant_id, space_id, title, icon, status, blocks, version_number,
+        is_private, created_by_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, '📝', 'draft', ?, 1, 0, ?, ?, ?)
+    `).run(documentId, req.tenantId!, (space as any).id, `Meeting Summary - ${meeting.title}`, JSON.stringify(blocks), req.user!.id, now, now);
+  }
+
+  rawDb.prepare(`
+    UPDATE meetings SET notes = ?, transcript = ?, summary = ?, action_items = ?, summary_document_id = ? WHERE id = ?
+  `).run(notes, transcript, summary, JSON.stringify(actionItems), documentId, meeting.id);
+
+  return res.json({ message: 'Meeting recap published to Knowledge Base.', documentId });
 });

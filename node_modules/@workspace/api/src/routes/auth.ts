@@ -15,6 +15,10 @@ import {
   evaluatePasswordNist,
   SignUpSchema,
   LoginSchema,
+  ChangePasswordSchema,
+  DisableMfaSchema,
+  PasswordResetRequestSchema,
+  PasswordResetConfirmSchema,
   RolePermissions,
 } from '@workspace/shared';
 import {
@@ -24,29 +28,29 @@ import {
   recordFailedAttempt,
   resetRateLimit,
 } from '../middleware/auth.js';
+import { isDemoModeEnabled } from '../middleware/requestContext.js';
+import { revokeSessionSockets, revokeUserSockets } from '../realtime/gateway.js';
 
 export const authRouter = Router();
 
 const SESSION_COOKIE_NAME = process.env.NODE_ENV === 'production' ? '__Host-session' : 'session';
-const COOKIE_OPTIONS = {
+const getCookieOptions = (rememberMe = true) => ({
   httpOnly: true,
   secure: process.env.NODE_ENV === 'production',
   sameSite: 'lax' as const,
   path: '/',
-  maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days absolute timeout
-};
+  maxAge: rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000,
+});
 
-/**
- * Helper to create and attach a server-side session.
- */
-function createSession(res: Response, tenantId: string, userId: string, req: AuthenticatedRequest) {
+function createSession(res: Response, tenantId: string, userId: string, req: AuthenticatedRequest, rememberMe = true) {
   const token = generateSecureToken();
   const sessionId = crypto.randomUUID();
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000); // 30 days
+  const ttlMs = rememberMe ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+  const expiresAt = new Date(now.getTime() + ttlMs);
 
   const userAgent = req.headers['user-agent'] || 'Unknown Browser';
-  const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+  const ipAddress = (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1';
 
   let deviceLabel = 'Desktop Web';
   if (/mobile/i.test(userAgent)) deviceLabel = 'Mobile Web';
@@ -59,9 +63,22 @@ function createSession(res: Response, tenantId: string, userId: string, req: Aut
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(sessionId, token, tenantId, userId, deviceLabel, ipAddress, userAgent, now.toISOString(), now.toISOString(), expiresAt.toISOString());
 
-  res.cookie(SESSION_COOKIE_NAME, token, COOKIE_OPTIONS);
+  res.cookie(SESSION_COOKIE_NAME, token, getCookieOptions(rememberMe));
   return { sessionId, token };
 }
+
+/**
+ * GET /api/v1/auth/config
+ * Public capabilities metadata (e.g., demo mode toggle).
+ */
+authRouter.get('/config', (_req, res: Response) => {
+  return res.json({
+    demoMode: isDemoModeEnabled(),
+    registrationEnabled: true,
+    mfaSupported: true,
+    passwordPolicyMinLength: 12,
+  });
+});
 
 /**
  * POST /api/v1/auth/signup
@@ -75,7 +92,6 @@ authRouter.post('/signup', async (req: AuthenticatedRequest, res: Response) => {
 
     const { email, password, fullName, tenantName } = parseResult.data;
 
-    // NIST SP 800-63B validation
     const nistEvaluation = evaluatePasswordNist(password);
     if (!nistEvaluation.isValid) {
       return res.status(400).json({
@@ -85,10 +101,8 @@ authRouter.post('/signup', async (req: AuthenticatedRequest, res: Response) => {
       });
     }
 
-    // Check if user already exists
     const existing = rawDb.prepare('SELECT id FROM users WHERE email = ?').get(email.toLowerCase());
     if (existing) {
-      // Anti-enumeration: Return generic error
       return res.status(400).json({ error: 'Unable to process registration with provided details.' });
     }
 
@@ -97,36 +111,75 @@ authRouter.post('/signup', async (req: AuthenticatedRequest, res: Response) => {
     const now = new Date().toISOString();
     const pwdHash = hashPassword(password);
 
-    const orgName = tenantName || `${fullName}'s Organization`;
+    const orgName = tenantName?.trim() || `${fullName}'s Organization`;
     const orgSlug = orgName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') + '-' + Math.floor(1000 + Math.random() * 9000);
-
-    // Create Tenant, User, and Membership
-    rawDb.prepare('INSERT INTO tenants (id, slug, name, created_at) VALUES (?, ?, ?, ?)').run(
-      tenantId, orgSlug, orgName, now
-    );
-
-    rawDb.prepare(`
-      INSERT INTO users (id, email, password_hash, full_name, avatar_url, is_email_verified, mfa_enabled, created_at)
-      VALUES (?, ?, ?, ?, ?, 1, 0, ?)
-    `).run(userId, email.toLowerCase(), pwdHash, fullName, '👤', now);
-
-    rawDb.prepare('INSERT INTO memberships (id, tenant_id, user_id, role, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      crypto.randomUUID(), tenantId, userId, 'Owner', now
-    );
-
-    // Create default project and channel
     const projId = crypto.randomUUID();
-    rawDb.prepare(`
-      INSERT INTO projects (id, tenant_id, key, name, description, lead_id, created_at)
-      VALUES (?, ?, 'MAIN', 'General Project', 'Default agile project workspace', ?, ?)
-    `).run(projId, tenantId, userId, now);
+    const sprintId = crypto.randomUUID();
+    const spaceId = crypto.randomUUID();
+    const welcomeDocId = crypto.randomUUID();
+    const startDate = now.slice(0, 10);
+    const endDate = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-    rawDb.prepare(`
-      INSERT INTO channels (id, tenant_id, project_id, name, topic, is_private, created_by_id, created_at)
-      VALUES (?, ?, ?, 'general', 'Company-wide discussion', 0, ?, ?)
-    `).run(crypto.randomUUID(), tenantId, projId, userId, now);
+    const starterBlocks = JSON.stringify([
+      { id: 'b1', type: 'h1', content: `Welcome to ${orgName}` },
+      { id: 'b2', type: 'callout', content: 'This workspace connects your Agile Board, Team Channels, Video Huddles, and Knowledge Docs under strict tenant isolation.' },
+      { id: 'b3', type: 'checklist', content: 'Create your first issue on the Agile Board', checked: false },
+      { id: 'b4', type: 'checklist', content: 'Say hello in #general or invite teammates from Administration', checked: false },
+    ]);
 
-    // Log audit event
+    rawDb.exec('BEGIN');
+    try {
+      rawDb.prepare('INSERT INTO tenants (id, slug, name, plan, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+        tenantId, orgSlug, orgName, 'Enterprise', now, now
+      );
+
+      rawDb.prepare(`
+        INSERT INTO users (id, email, password_hash, full_name, avatar_url, is_email_verified, mfa_enabled, is_active, created_at)
+        VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?)
+      `).run(userId, email.toLowerCase(), pwdHash, fullName.trim(), '👤', now);
+
+      rawDb.prepare('INSERT INTO memberships (id, tenant_id, user_id, role, is_active, created_at) VALUES (?, ?, ?, ?, 1, ?)').run(
+        crypto.randomUUID(), tenantId, userId, 'Owner', now
+      );
+
+      rawDb.prepare(`
+        INSERT INTO projects (id, tenant_id, key, name, description, lead_id, status, created_at, updated_at)
+        VALUES (?, ?, 'MAIN', 'General Project', 'Default agile project workspace', ?, 'active', ?, ?)
+      `).run(projId, tenantId, userId, now, now);
+
+      rawDb.prepare(`
+        INSERT INTO project_members (id, tenant_id, project_id, user_id, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(crypto.randomUUID(), tenantId, projId, userId, now);
+
+      rawDb.prepare(`
+        INSERT INTO sprints (id, tenant_id, project_id, name, goal, status, start_date, end_date, created_at)
+        VALUES (?, ?, ?, 'Sprint 1', 'Kickoff sprint for your new workspace', 'active', ?, ?, ?)
+      `).run(sprintId, tenantId, projId, startDate, endDate, now);
+
+      rawDb.prepare(`
+        INSERT INTO channels (id, tenant_id, project_id, name, topic, is_private, created_by_id, created_at)
+        VALUES (?, ?, ?, 'general', 'Company-wide discussion', 0, ?, ?)
+      `).run(crypto.randomUUID(), tenantId, projId, userId, now);
+
+      rawDb.prepare(`
+        INSERT INTO spaces (id, tenant_id, name, icon, description, is_private, created_at)
+        VALUES (?, ?, 'General Docs', '📘', 'Team specifications, notes, and onboarding guides.', 0, ?)
+      `).run(spaceId, tenantId, now);
+
+      rawDb.prepare(`
+        INSERT INTO documents (
+          id, tenant_id, space_id, title, icon, status, blocks, version_number,
+          is_private, linked_project_id, created_by_id, created_at, updated_at
+        ) VALUES (?, ?, ?, 'Getting Started Guide', '🚀', 'approved', ?, 1, 0, ?, ?, ?, ?)
+      `).run(welcomeDocId, tenantId, spaceId, starterBlocks, projId, userId, now, now);
+
+      rawDb.exec('COMMIT');
+    } catch (txErr) {
+      rawDb.exec('ROLLBACK');
+      throw txErr;
+    }
+
     db.logAuditEvent({
       tenantId,
       actorId: userId,
@@ -139,14 +192,13 @@ authRouter.post('/signup', async (req: AuthenticatedRequest, res: Response) => {
       userAgent: req.headers['user-agent'],
     });
 
-    // Create session
-    const { token } = createSession(res, tenantId, userId, req);
+    const { token } = createSession(res, tenantId, userId, req, true);
 
     return res.status(201).json({
       message: 'Account created successfully',
       token,
-      user: { id: userId, email: email.toLowerCase(), fullName, role: 'Owner' },
-      tenant: { id: tenantId, name: orgName, slug: orgSlug },
+      user: { id: userId, email: email.toLowerCase(), fullName, role: 'Owner', mfaEnabled: false },
+      tenant: { id: tenantId, name: orgName, slug: orgSlug, plan: 'Enterprise' },
       permissions: RolePermissions['Owner'],
     });
   } catch (err) {
@@ -165,21 +217,23 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ error: 'Validation Error', details: parseResult.error.format() });
     }
 
-    const { email, password, totpCode, recoveryCode } = parseResult.data;
+    const { email, password, totpCode, recoveryCode, rememberMe } = parseResult.data;
     const ip = req.ip || '127.0.0.1';
     const rateLimitKey = `${ip}:${email.toLowerCase()}`;
 
-    // Rate limiting
     const rateStatus = checkRateLimit(rateLimitKey);
     if (!rateStatus.allowed) {
+      res.setHeader('Retry-After', String(rateStatus.waitSeconds || 60));
       return res.status(429).json({
         error: 'Too Many Requests',
-        message: `Account temporarily locked due to consecutive failed attempts. Please retry in ${rateStatus.waitSeconds} seconds.`,
+        code: 'RATE_LIMITED',
+        waitSeconds: rateStatus.waitSeconds,
+        message: `Too many failed attempts. Try again in ${rateStatus.waitSeconds} seconds.`,
       });
     }
 
     const user = rawDb.prepare(`
-      SELECT id, email, password_hash, full_name, avatar_url, is_email_verified, mfa_enabled, mfa_secret
+      SELECT id, email, password_hash, full_name, avatar_url, is_email_verified, mfa_enabled, mfa_secret, is_active
       FROM users
       WHERE email = ?
     `).get(email.toLowerCase()) as {
@@ -191,21 +245,47 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
       is_email_verified: number;
       mfa_enabled: number;
       mfa_secret?: string;
+      is_active: number;
     } | undefined;
 
     if (!user) {
       fakeTimingEqualizer();
-      recordFailedAttempt(rateLimitKey);
+      const attempt = recordFailedAttempt(rateLimitKey);
+      if (attempt.waitSeconds) {
+        res.setHeader('Retry-After', String(attempt.waitSeconds));
+        return res.status(429).json({
+          error: 'Too Many Requests',
+          code: 'RATE_LIMITED',
+          waitSeconds: attempt.waitSeconds,
+          message: `Too many failed attempts. Try again in ${attempt.waitSeconds} seconds.`,
+        });
+      }
       return res.status(401).json({ error: 'Invalid credentials', message: 'Invalid email or password.' });
     }
 
     const isMatch = verifyPassword(password, user.password_hash);
     if (!isMatch) {
-      recordFailedAttempt(rateLimitKey);
+      const attempt = recordFailedAttempt(rateLimitKey);
+      if (attempt.waitSeconds) {
+        res.setHeader('Retry-After', String(attempt.waitSeconds));
+        return res.status(429).json({
+          error: 'Too Many Requests',
+          code: 'RATE_LIMITED',
+          waitSeconds: attempt.waitSeconds,
+          message: `Too many failed attempts. Try again in ${attempt.waitSeconds} seconds.`,
+        });
+      }
       return res.status(401).json({ error: 'Invalid credentials', message: 'Invalid email or password.' });
     }
 
-    // Check Multi-Factor Authentication if enabled
+    if (!user.is_active) {
+      return res.status(403).json({
+        error: 'Account Deactivated',
+        code: 'USER_INACTIVE',
+        message: 'This account has been deactivated by an administrator.',
+      });
+    }
+
     if (Boolean(user.mfa_enabled)) {
       if (!totpCode && !recoveryCode) {
         return res.status(200).json({
@@ -216,7 +296,16 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
 
       if (totpCode) {
         if (!user.mfa_secret || !verifyTotpCode(totpCode, user.mfa_secret)) {
-          recordFailedAttempt(rateLimitKey);
+          const attempt = recordFailedAttempt(rateLimitKey);
+          if (attempt.waitSeconds) {
+            res.setHeader('Retry-After', String(attempt.waitSeconds));
+            return res.status(429).json({
+              error: 'Too Many Requests',
+              code: 'RATE_LIMITED',
+              waitSeconds: attempt.waitSeconds,
+              message: `Too many failed attempts. Try again in ${attempt.waitSeconds} seconds.`,
+            });
+          }
           return res.status(401).json({ error: 'Invalid MFA Code', message: 'The 6-digit TOTP code is incorrect or expired.' });
         }
       } else if (recoveryCode) {
@@ -230,31 +319,34 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
           return res.status(401).json({ error: 'Invalid Recovery Code', message: 'Recovery code is invalid or has already been used.' });
         }
 
-        // Mark recovery code as consumed
         rawDb.prepare('UPDATE recovery_codes SET used_at = ? WHERE id = ?').run(new Date().toISOString(), validRecovery.id);
       }
     }
 
-    // Reset rate limiter on successful login
     resetRateLimit(rateLimitKey);
 
-    // Get primary tenant membership
     const membership = rawDb.prepare(`
-      SELECT m.id, m.tenant_id, m.role, t.name as tenant_name, t.slug as tenant_slug
+      SELECT m.id, m.tenant_id, m.role, m.is_active, t.name as tenant_name, t.slug as tenant_slug, t.plan as tenant_plan
       FROM memberships m
       JOIN tenants t ON t.id = m.tenant_id
-      WHERE m.user_id = ?
+      WHERE m.user_id = ? AND m.is_active = 1
       LIMIT 1
-    `).get(user.id) as { id: string; tenant_id: string; role: any; tenant_name: string; tenant_slug: string } | undefined;
+    `).get(user.id) as {
+      id: string;
+      tenant_id: string;
+      role: any;
+      is_active: number;
+      tenant_name: string;
+      tenant_slug: string;
+      tenant_plan?: string;
+    } | undefined;
 
     if (!membership) {
-      return res.status(403).json({ error: 'Access Denied', message: 'User is not assigned to any active organization.' });
+      return res.status(403).json({ error: 'Access Denied', message: 'User has no active organization membership.' });
     }
 
-    // Create session & rotate cookie
-    const { token } = createSession(res, membership.tenant_id, user.id, req);
+    const { token } = createSession(res, membership.tenant_id, user.id, req, rememberMe !== false);
 
-    // Log audit event
     db.logAuditEvent({
       tenantId: membership.tenant_id,
       actorId: user.id,
@@ -262,7 +354,7 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
       action: 'auth:login_success',
       resourceType: 'session',
       resourceId: token.substring(0, 8),
-      details: { mfaUsed: Boolean(user.mfa_enabled), method: recoveryCode ? 'recovery_code' : 'totp' },
+      details: { mfaUsed: Boolean(user.mfa_enabled), method: recoveryCode ? 'recovery_code' : totpCode ? 'totp' : 'password' },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
     });
@@ -282,6 +374,7 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
         id: membership.tenant_id,
         name: membership.tenant_name,
         slug: membership.tenant_slug,
+        plan: membership.tenant_plan || 'Enterprise',
       },
       permissions: RolePermissions[membership.role as keyof typeof RolePermissions] || [],
     });
@@ -292,10 +385,166 @@ authRouter.post('/login', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 /**
+ * POST /api/v1/auth/forgot-password
+ */
+authRouter.post('/forgot-password', (req: AuthenticatedRequest, res: Response) => {
+  const parse = PasswordResetRequestSchema.safeParse(req.body);
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Validation Error', details: parse.error.format() });
+  }
+
+  const email = parse.data.email.toLowerCase();
+  const user = rawDb.prepare('SELECT id, email, is_active FROM users WHERE email = ?').get(email) as {
+    id: string;
+    email: string;
+    is_active: number;
+  } | undefined;
+
+  let previewToken: string | undefined;
+  if (user && user.is_active) {
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = sha256(rawToken);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
+
+    rawDb.prepare(`
+      INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(crypto.randomUUID(), user.id, tokenHash, expiresAt, now.toISOString());
+
+    const membership = rawDb.prepare('SELECT tenant_id FROM memberships WHERE user_id = ? LIMIT 1').get(user.id) as { tenant_id: string } | undefined;
+    if (membership) {
+      db.logAuditEvent({
+        tenantId: membership.tenant_id,
+        actorId: user.id,
+        actorEmail: user.email,
+        action: 'auth:password_reset_requested',
+        resourceType: 'user',
+        resourceId: user.id,
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+      });
+    }
+
+    if (isDemoModeEnabled()) {
+      previewToken = rawToken;
+    }
+  }
+
+  return res.json({
+    message: 'If an active account exists for that email, a reset link has been issued (valid for 30 minutes).',
+    ...(previewToken ? { resetPath: `/reset-password?token=${previewToken}` } : {}),
+  });
+});
+
+/**
+ * POST /api/v1/auth/reset-password
+ */
+authRouter.post('/reset-password', (req: AuthenticatedRequest, res: Response) => {
+  const parse = PasswordResetConfirmSchema.safeParse(req.body);
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Validation Error', details: parse.error.format() });
+  }
+
+  const { token, newPassword } = parse.data;
+  const nist = evaluatePasswordNist(newPassword);
+  if (!nist.isValid) {
+    return res.status(400).json({ error: 'Password Policy Violation', details: nist.feedback });
+  }
+
+  const tokenHash = sha256(token.trim());
+  const record = rawDb.prepare(`
+    SELECT id, user_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?
+  `).get(tokenHash) as { id: string; user_id: string; expires_at: string; used_at?: string } | undefined;
+
+  if (!record || record.used_at || new Date() > new Date(record.expires_at)) {
+    return res.status(400).json({ error: 'Invalid or expired password reset token.' });
+  }
+
+  const now = new Date().toISOString();
+  const newHash = hashPassword(newPassword);
+
+  rawDb.exec('BEGIN');
+  try {
+    rawDb.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, record.user_id);
+    rawDb.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?').run(now, record.id);
+    rawDb.prepare('DELETE FROM sessions WHERE user_id = ?').run(record.user_id);
+    rawDb.exec('COMMIT');
+  } catch (err) {
+    rawDb.exec('ROLLBACK');
+    throw err;
+  }
+
+  revokeUserSockets(record.user_id);
+
+  const user = rawDb.prepare('SELECT email FROM users WHERE id = ?').get(record.user_id) as { email: string } | undefined;
+  const membership = rawDb.prepare('SELECT tenant_id FROM memberships WHERE user_id = ? LIMIT 1').get(record.user_id) as { tenant_id: string } | undefined;
+  if (user && membership) {
+    db.logAuditEvent({
+      tenantId: membership.tenant_id,
+      actorId: record.user_id,
+      actorEmail: user.email,
+      action: 'auth:password_reset_completed',
+      resourceType: 'user',
+      resourceId: record.user_id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'],
+    });
+  }
+
+  return res.json({ message: 'Password updated successfully. Sign in with your new password.' });
+});
+
+/**
+ * POST /api/v1/auth/change-password
+ */
+authRouter.post('/change-password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const parse = ChangePasswordSchema.safeParse(req.body);
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Validation Error', details: parse.error.format() });
+  }
+
+  const { currentPassword, newPassword, revokeOtherSessions } = parse.data;
+  const userRow = rawDb.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user!.id) as { password_hash: string } | undefined;
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  const nist = evaluatePasswordNist(newPassword);
+  if (!nist.isValid) {
+    return res.status(400).json({ error: 'Password Policy Violation', details: nist.feedback });
+  }
+
+  const newHash = hashPassword(newPassword);
+  rawDb.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, req.user!.id);
+
+  if (revokeOtherSessions) {
+    const otherSessions = rawDb.prepare('SELECT id FROM sessions WHERE user_id = ? AND id != ?').all(req.user!.id, req.session!.id) as { id: string }[];
+    rawDb.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(req.user!.id, req.session!.id);
+    otherSessions.forEach((s) => revokeSessionSockets(s.id));
+  }
+
+  db.logAuditEvent({
+    tenantId: req.tenantId!,
+    actorId: req.user!.id,
+    actorEmail: req.user!.email,
+    action: 'auth:password_changed',
+    resourceType: 'user',
+    resourceId: req.user!.id,
+    details: { revokedOtherSessions: revokeOtherSessions },
+    ipAddress: req.ip,
+    userAgent: req.headers['user-agent'],
+  });
+
+  return res.json({ message: 'Password updated successfully.' });
+});
+
+/**
  * POST /api/v1/auth/logout
  */
 authRouter.post('/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   if (req.session) {
+    revokeSessionSockets(req.session.id);
     rawDb.prepare('DELETE FROM sessions WHERE id = ?').run(req.session.id);
 
     db.logAuditEvent({
@@ -319,21 +568,37 @@ authRouter.post('/logout', requireAuth, (req: AuthenticatedRequest, res: Respons
  */
 authRouter.get('/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const memberships = rawDb.prepare(`
-    SELECT m.tenant_id, m.role, t.name as tenant_name, t.slug as tenant_slug
+    SELECT m.tenant_id, m.role, t.name as tenant_name, t.slug as tenant_slug, t.plan as tenant_plan
     FROM memberships m
     JOIN tenants t ON t.id = m.tenant_id
-    WHERE m.user_id = ?
+    WHERE m.user_id = ? AND m.is_active = 1
   `).all(req.user!.id);
 
-  const currentTenant = rawDb.prepare('SELECT id, name, slug FROM tenants WHERE id = ?').get(req.tenantId!);
+  const currentTenant = rawDb.prepare('SELECT id, name, slug, plan FROM tenants WHERE id = ?').get(req.tenantId!);
+  const pref = rawDb.prepare('SELECT theme FROM user_preferences WHERE user_id = ?').get(req.user!.id) as { theme?: string } | undefined;
 
   return res.json({
     user: req.user,
     role: req.role,
     tenant: currentTenant,
     memberships,
+    theme: pref?.theme || 'dark',
     permissions: req.role ? RolePermissions[req.role] : [],
   });
+});
+
+/**
+ * PATCH /api/v1/auth/preferences
+ */
+authRouter.patch('/preferences', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const theme = req.body?.theme === 'light' ? 'light' : 'dark';
+  const now = new Date().toISOString();
+  rawDb.prepare(`
+    INSERT INTO user_preferences (user_id, theme, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET theme = excluded.theme, updated_at = excluded.updated_at
+  `).run(req.user!.id, theme, now);
+  return res.json({ theme });
 });
 
 /**
@@ -341,14 +606,13 @@ authRouter.get('/me', requireAuth, (req: AuthenticatedRequest, res: Response) =>
  */
 authRouter.post('/mfa/setup', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { secretBase32, qrCodeDataUrl } = await generateTotpSecret(req.user!.email);
-    // Temporarily save secret awaiting verification
+    const { secretBase32, qrCodeDataUrl } = await generateTotpSecret(req.user!.email, 'ANIX OS');
     rawDb.prepare('UPDATE users SET mfa_secret = ? WHERE id = ?').run(secretBase32, req.user!.id);
 
     return res.json({
       secret: secretBase32,
       qrCode: qrCodeDataUrl,
-      instructions: 'Scan this QR code with Google Authenticator, Authy, or Apple Keychain, then enter the 6-digit verification code.',
+      instructions: 'Scan this QR code with your authenticator app, then enter the 6-digit verification code.',
     });
   } catch (err) {
     console.error('MFA setup error:', err);
@@ -361,7 +625,7 @@ authRouter.post('/mfa/setup', requireAuth, async (req: AuthenticatedRequest, res
  */
 authRouter.post('/mfa/enable', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const { totpCode } = req.body;
-  if (!totpCode || totpCode.length !== 6) {
+  if (!totpCode || String(totpCode).length !== 6) {
     return res.status(400).json({ error: 'A 6-digit TOTP code is required' });
   }
 
@@ -370,15 +634,13 @@ authRouter.post('/mfa/enable', requireAuth, (req: AuthenticatedRequest, res: Res
     return res.status(400).json({ error: 'MFA setup has not been initiated' });
   }
 
-  const isValid = verifyTotpCode(totpCode, user.mfa_secret);
+  const isValid = verifyTotpCode(String(totpCode), user.mfa_secret);
   if (!isValid) {
     return res.status(400).json({ error: 'Invalid TOTP code' });
   }
 
-  // Enable MFA
   rawDb.prepare('UPDATE users SET mfa_enabled = 1 WHERE id = ?').run(req.user!.id);
 
-  // Generate 10 single-use recovery codes
   const { plainCodes, hashedCodes } = generateRecoveryCodes();
   rawDb.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(req.user!.id);
 
@@ -404,8 +666,107 @@ authRouter.post('/mfa/enable', requireAuth, (req: AuthenticatedRequest, res: Res
   return res.json({
     message: 'TOTP Multi-Factor Authentication enabled successfully.',
     recoveryCodes: plainCodes,
-    warning: 'Save these recovery codes in a secure vault. Each code can only be used once if you lose your authenticator device.',
+    warning: 'Save these recovery codes securely. Each code can be used once.',
   });
+});
+
+/**
+ * POST /api/v1/auth/mfa/disable
+ */
+authRouter.post('/mfa/disable', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const parse = DisableMfaSchema.safeParse(req.body);
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Validation Error', details: parse.error.format() });
+  }
+
+  const user = rawDb.prepare('SELECT password_hash, mfa_enabled, mfa_secret FROM users WHERE id = ?').get(req.user!.id) as {
+    password_hash: string;
+    mfa_enabled: number;
+    mfa_secret?: string;
+  } | undefined;
+
+  if (!user || !user.mfa_enabled) {
+    return res.status(400).json({ error: 'MFA is not currently enabled.' });
+  }
+
+  const { password, totpCode } = parse.data;
+  const passwordOk = password ? verifyPassword(password, user.password_hash) : false;
+  const totpOk = totpCode && user.mfa_secret ? verifyTotpCode(totpCode, user.mfa_secret) : false;
+  if (!passwordOk && !totpOk) {
+    return res.status(401).json({ error: 'Enter your current password or a valid 6-digit TOTP code to disable MFA.' });
+  }
+
+  rawDb.prepare('UPDATE users SET mfa_enabled = 0, mfa_secret = NULL WHERE id = ?').run(req.user!.id);
+  rawDb.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(req.user!.id);
+
+  db.logAuditEvent({
+    tenantId: req.tenantId!,
+    actorId: req.user!.id,
+    actorEmail: req.user!.email,
+    action: 'auth:mfa_disabled',
+    resourceType: 'user',
+    resourceId: req.user!.id,
+    ipAddress: req.ip,
+    userAgent: req.headers['user-agent'],
+  });
+
+  return res.json({ message: 'TOTP Multi-Factor Authentication has been disabled.' });
+});
+
+/**
+ * POST /api/v1/auth/mfa/recovery-codes/regenerate
+ */
+authRouter.post('/mfa/recovery-codes/regenerate', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const user = rawDb.prepare('SELECT mfa_enabled, mfa_secret FROM users WHERE id = ?').get(req.user!.id) as {
+    mfa_enabled: number;
+    mfa_secret?: string;
+  } | undefined;
+
+  if (!user?.mfa_enabled || !user.mfa_secret) {
+    return res.status(400).json({ error: 'Enable TOTP MFA before generating recovery codes.' });
+  }
+
+  const totpCode = String(req.body?.totpCode || '');
+  if (!verifyTotpCode(totpCode, user.mfa_secret)) {
+    return res.status(401).json({ error: 'Valid 6-digit TOTP code required to regenerate recovery codes.' });
+  }
+
+  const { plainCodes, hashedCodes } = generateRecoveryCodes();
+  rawDb.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(req.user!.id);
+  const insertRecovery = rawDb.prepare(
+    'INSERT INTO recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)'
+  );
+  const now = new Date().toISOString();
+  for (const hash of hashedCodes) {
+    insertRecovery.run(crypto.randomUUID(), req.user!.id, hash, now);
+  }
+
+  db.logAuditEvent({
+    tenantId: req.tenantId!,
+    actorId: req.user!.id,
+    actorEmail: req.user!.email,
+    action: 'auth:recovery_codes_regenerated',
+    resourceType: 'user',
+    resourceId: req.user!.id,
+    ipAddress: req.ip,
+    userAgent: req.headers['user-agent'],
+  });
+
+  return res.json({ recoveryCodes: plainCodes });
+});
+
+/**
+ * GET /api/v1/auth/mfa/recovery-codes/status
+ */
+authRouter.get('/mfa/recovery-codes/status', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const row = rawDb.prepare(`
+    SELECT
+      COUNT(*) as total,
+      SUM(CASE WHEN used_at IS NULL THEN 1 ELSE 0 END) as remaining
+    FROM recovery_codes
+    WHERE user_id = ?
+  `).get(req.user!.id) as { total: number; remaining: number | null };
+  return res.json({ total: row.total || 0, remaining: row.remaining || 0 });
 });
 
 /**
@@ -413,10 +774,12 @@ authRouter.post('/mfa/enable', requireAuth, (req: AuthenticatedRequest, res: Res
  */
 authRouter.get('/sessions', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const sessions = rawDb.prepare(`
-    SELECT id, device_label, ip_address, user_agent, created_at, last_seen_at
-    FROM sessions
-    WHERE user_id = ?
-    ORDER BY last_seen_at DESC
+    SELECT s.id, s.device_label, s.ip_address, s.user_agent, s.created_at, s.last_seen_at, s.expires_at,
+           t.name as tenant_name
+    FROM sessions s
+    JOIN tenants t ON t.id = s.tenant_id
+    WHERE s.user_id = ?
+    ORDER BY s.last_seen_at DESC
   `).all(req.user!.id) as Array<{
     id: string;
     device_label: string;
@@ -424,14 +787,21 @@ authRouter.get('/sessions', requireAuth, (req: AuthenticatedRequest, res: Respon
     user_agent: string;
     created_at: string;
     last_seen_at: string;
+    expires_at: string;
+    tenant_name: string;
   }>;
 
-  const mapped = sessions.map((s) => ({
-    ...s,
+  return res.json(sessions.map((s) => ({
+    id: s.id,
+    deviceLabel: s.device_label,
+    ipAddress: s.ip_address,
+    userAgent: s.user_agent,
+    createdAt: s.created_at,
+    lastSeenAt: s.last_seen_at,
+    expiresAt: s.expires_at,
+    tenantName: s.tenant_name,
     isCurrent: s.id === req.session?.id,
-  }));
-
-  return res.json(mapped);
+  })));
 });
 
 /**
@@ -439,17 +809,22 @@ authRouter.get('/sessions', requireAuth, (req: AuthenticatedRequest, res: Respon
  */
 authRouter.post('/sessions/:id/revoke', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const sessionId = req.params.id;
-  const target = rawDb.prepare('SELECT id, user_id FROM sessions WHERE id = ?').get(sessionId) as { id: string; user_id: string } | undefined;
+  const target = rawDb.prepare('SELECT id, user_id, tenant_id FROM sessions WHERE id = ?').get(sessionId) as {
+    id: string;
+    user_id: string;
+    tenant_id: string;
+  } | undefined;
 
   if (!target) {
     return res.status(404).json({ error: 'Session not found' });
   }
 
-  // Users can revoke their own sessions; Admins can revoke anyone's
-  if (target.user_id !== req.user!.id && req.role !== 'Owner' && req.role !== 'Admin') {
+  const sameTenantAdmin = target.tenant_id === req.tenantId && (req.role === 'Owner' || req.role === 'Admin');
+  if (target.user_id !== req.user!.id && !sameTenantAdmin) {
     return res.status(403).json({ error: 'Permission denied to revoke this session' });
   }
 
+  revokeSessionSockets(sessionId);
   rawDb.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
 
   db.logAuditEvent({
@@ -464,7 +839,59 @@ authRouter.post('/sessions/:id/revoke', requireAuth, (req: AuthenticatedRequest,
     userAgent: req.headers['user-agent'],
   });
 
-  return res.json({ message: 'Session revoked successfully' });
+  return res.json({ message: 'Session revoked successfully', revokedCurrent: sessionId === req.session?.id });
+});
+
+/**
+ * POST /api/v1/auth/sessions/revoke-all
+ */
+authRouter.post('/sessions/revoke-all', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const includeCurrent = Boolean(req.body?.includeCurrent);
+  const targets = (includeCurrent
+    ? rawDb.prepare('SELECT id FROM sessions WHERE user_id = ?').all(req.user!.id)
+    : rawDb.prepare('SELECT id FROM sessions WHERE user_id = ? AND id != ?').all(req.user!.id, req.session!.id)
+  ) as { id: string }[];
+
+  for (const s of targets) {
+    revokeSessionSockets(s.id);
+  }
+
+  if (includeCurrent) {
+    rawDb.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.user!.id);
+    res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+  } else {
+    rawDb.prepare('DELETE FROM sessions WHERE user_id = ? AND id != ?').run(req.user!.id, req.session!.id);
+  }
+
+  db.logAuditEvent({
+    tenantId: req.tenantId!,
+    actorId: req.user!.id,
+    actorEmail: req.user!.email,
+    action: 'session:revoked_all',
+    resourceType: 'user',
+    resourceId: req.user!.id,
+    details: { includeCurrent, count: targets.length },
+    ipAddress: req.ip,
+    userAgent: req.headers['user-agent'],
+  });
+
+  return res.json({ message: `Revoked ${targets.length} session(s).`, signedOut: includeCurrent });
+});
+
+/**
+ * GET /api/v1/auth/security-activity
+ */
+authRouter.get('/security-activity', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const events = rawDb.prepare(`
+    SELECT id, action, resource_type, resource_id, ip_address, user_agent, created_at
+    FROM audit_events
+    WHERE tenant_id = ? AND actor_id = ?
+      AND (action LIKE 'auth:%' OR action LIKE 'session:%')
+    ORDER BY created_at DESC, rowid DESC
+    LIMIT 20
+  `).all(req.tenantId!, req.user!.id);
+
+  return res.json(events);
 });
 
 /**
@@ -477,17 +904,16 @@ authRouter.post('/tenants/switch', requireAuth, (req: AuthenticatedRequest, res:
   }
 
   const membership = rawDb.prepare(`
-    SELECT m.role, t.name, t.slug
+    SELECT m.role, t.name, t.slug, t.plan
     FROM memberships m
     JOIN tenants t ON t.id = m.tenant_id
-    WHERE m.tenant_id = ? AND m.user_id = ?
-  `).get(tenantId, req.user!.id) as { role: any; name: string; slug: string } | undefined;
+    WHERE m.tenant_id = ? AND m.user_id = ? AND m.is_active = 1
+  `).get(tenantId, req.user!.id) as { role: any; name: string; slug: string; plan?: string } | undefined;
 
   if (!membership) {
-    return res.status(403).json({ error: 'You are not a member of this tenant' });
+    return res.status(403).json({ error: 'You are not an active member of this tenant' });
   }
 
-  // Update session's active tenant
   rawDb.prepare('UPDATE sessions SET tenant_id = ? WHERE id = ?').run(tenantId, req.session!.id);
 
   db.logAuditEvent({
@@ -502,7 +928,7 @@ authRouter.post('/tenants/switch', requireAuth, (req: AuthenticatedRequest, res:
 
   return res.json({
     message: 'Active organization switched successfully',
-    tenant: { id: tenantId, name: membership.name, slug: membership.slug },
+    tenant: { id: tenantId, name: membership.name, slug: membership.slug, plan: membership.plan || 'Enterprise' },
     role: membership.role,
     permissions: RolePermissions[membership.role as keyof typeof RolePermissions] || [],
   });

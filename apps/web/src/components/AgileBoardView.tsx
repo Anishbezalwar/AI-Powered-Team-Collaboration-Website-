@@ -1,324 +1,427 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  Plus,
-  Play,
-  CheckCircle2,
-  Calendar,
-  Layers,
-  AlertCircle,
-  Clock,
-  Filter,
-  Search,
-  Tag,
+  ArrowLeft,
   ArrowRight,
-  Flame,
+  Calendar,
+  Keyboard,
+  Layers,
+  Plus,
 } from 'lucide-react';
+import { can, Permissions } from '@workspace/shared';
 import { api } from '../api.js';
+import {
+  Avatar,
+  Badge,
+  Button,
+  EmptyState,
+  PriorityBadge,
+  SearchInput,
+  Select,
+  useToast,
+} from './ui/index.js';
 
 interface AgileBoardViewProps {
+  project: any;
   issues: any[];
-  sprints: any[];
   currentRole: string;
-  onRefreshIssues: () => void;
+  onRefresh: () => void;
   onSelectIssue: (issue: any) => void;
-  onOpenCreateIssue: () => void;
+  onCreateIssue: () => void;
 }
 
-const COLUMNS = [
-  { id: 'backlog', title: 'Backlog', color: 'border-slate-500/30' },
-  { id: 'in_progress', title: 'In Progress', color: 'border-indigo-500/40' },
-  { id: 'review', title: 'Code Review', color: 'border-amber-500/40' },
-  { id: 'done', title: 'Done', color: 'border-emerald-500/40' },
+const COLUMNS: Array<{ id: string; title: string; dot: string }> = [
+  { id: 'backlog', title: 'Backlog', dot: 'bg-[#64748B]' },
+  { id: 'todo', title: 'To Do', dot: 'bg-[#22C6D8]' },
+  { id: 'in_progress', title: 'In Progress', dot: 'bg-[#4F7CFF]' },
+  { id: 'review', title: 'In Review', dot: 'bg-[#9270F8]' },
+  { id: 'done', title: 'Done', dot: 'bg-[#17A879]' },
 ];
 
 export const AgileBoardView: React.FC<AgileBoardViewProps> = ({
+  project,
   issues,
-  sprints,
   currentRole,
-  onRefreshIssues,
+  onRefresh,
   onSelectIssue,
-  onOpenCreateIssue,
+  onCreateIssue,
 }) => {
-  const [filterPriority, setFilterPriority] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [draggedIssueId, setDraggedIssueId] = useState<string | null>(null);
-  const [completingSprint, setCompletingSprint] = useState<any | null>(null);
+  const { pushToast } = useToast();
+  const [search, setSearch] = useState('');
+  const [assigneeFilter, setAssigneeFilter] = useState('all');
+  const [priorityFilter, setPriorityFilter] = useState('all');
+  const [labelFilter, setLabelFilter] = useState('all');
+  const [groupBy, setGroupBy] = useState<'none' | 'priority'>('none');
 
-  const activeSprint = sprints.find((s) => s.status === 'active');
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [grabbedId, setGrabbedId] = useState<string | null>(null);
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const [optimisticOverrides, setOptimisticOverrides] = useState<Record<string, string>>({});
 
-  // Filter issues
-  const filteredIssues = issues.filter((issue) => {
-    if (filterPriority !== 'all' && issue.priority !== filterPriority) return false;
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const matchTitle = issue.title.toLowerCase().includes(q);
-      const matchKey = issue.issue_key.toLowerCase().includes(q);
-      if (!matchTitle && !matchKey) return false;
+  const canTransition = can(currentRole, Permissions.ISSUE_TRANSITION);
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const uniqueAssignees = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const i of issues) {
+      if (i.assignee_id && i.assignee_name) map.set(i.assignee_id, i.assignee_name.split(' (')[0]);
     }
-    return true;
-  });
+    return Array.from(map.entries());
+  }, [issues]);
 
-  // Handle Drag & Drop with Optimistic UI & Rollback on failure
-  const handleDragStart = (e: React.DragEvent, issueId: string) => {
-    e.dataTransfer.setData('text/plain', issueId);
-    setDraggedIssueId(issueId);
-  };
+  const uniqueLabels = useMemo(() => {
+    const set = new Set<string>();
+    for (const i of issues) {
+      for (const lbl of i.labels || []) set.add(lbl);
+    }
+    return Array.from(set).sort();
+  }, [issues]);
 
-  const handleDragOver = (e: React.DragEvent) => {
-    e.preventDefault();
-  };
+  const resolvedIssues = useMemo(
+    () =>
+      issues.map((i) => (optimisticOverrides[i.id] ? { ...i, status: optimisticOverrides[i.id] } : i)),
+    [issues, optimisticOverrides]
+  );
 
-  const handleDrop = async (e: React.DragEvent, targetStatus: string) => {
-    e.preventDefault();
-    const issueId = e.dataTransfer.getData('text/plain') || draggedIssueId;
-    if (!issueId) return;
+  const filteredIssues = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return resolvedIssues.filter((i) => {
+      if (assigneeFilter === 'unassigned' && i.assignee_id) return false;
+      if (assigneeFilter !== 'all' && assigneeFilter !== 'unassigned' && i.assignee_id !== assigneeFilter) return false;
+      if (priorityFilter !== 'all' && i.priority !== priorityFilter) return false;
+      if (labelFilter !== 'all' && !(i.labels || []).includes(labelFilter)) return false;
+      if (q) {
+        const hay = `${i.issue_key} ${i.title} ${i.task_category || ''} ${i.assignee_name || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [resolvedIssues, assigneeFilter, priorityFilter, labelFilter, search]);
 
-    const issue = issues.find((i) => i.id === issueId);
-    if (!issue || issue.status === targetStatus) return;
+  const moveIssue = async (issue: any, targetStatus: string) => {
+    if (!canTransition) {
+      pushToast({ tone: 'error', title: 'Read-only access', message: 'Your role cannot change issue columns.' });
+      return;
+    }
+    if (issue.status === targetStatus) return;
 
-    const originalStatus = issue.status;
-
-    // Optimistically update
-    issue.status = targetStatus;
+    const colTitle = COLUMNS.find((c) => c.id === targetStatus)?.title || targetStatus;
+    setOptimisticOverrides((prev) => ({ ...prev, [issue.id]: targetStatus }));
+    setLiveAnnouncement(`Moving ${issue.issue_key} to ${colTitle}`);
 
     try {
-      await api.issues.update(issueId, {
-        status: targetStatus,
-        version: issue.version,
+      await api.issues.update(issue.id, { status: targetStatus, version: issue.version });
+      setLiveAnnouncement(`${issue.issue_key} moved to ${colTitle}`);
+      await onRefresh();
+    } catch (err: any) {
+      setLiveAnnouncement(`Failed to move ${issue.issue_key}`);
+      pushToast({
+        tone: 'error',
+        title: 'Column transition reverted',
+        message: err?.message || 'Unable to move card.',
       });
-      onRefreshIssues();
-    } catch (err: any) {
-      // Rollback on conflict or failure
-      issue.status = originalStatus;
-      alert(`Status update failed: ${err.message}`);
-      onRefreshIssues();
     } finally {
-      setDraggedIssueId(null);
+      setOptimisticOverrides((prev) => {
+        const next = { ...prev };
+        delete next[issue.id];
+        return next;
+      });
     }
   };
 
-  const handleCompleteSprint = async () => {
-    if (!activeSprint) return;
-    try {
-      await api.projects.completeSprint(activeSprint.id);
-      setCompletingSprint(null);
-      alert(`Sprint '${activeSprint.name}' completed! Unfinished work carried over to backlog.`);
-      onRefreshIssues();
-    } catch (err: any) {
-      alert(`Failed to complete sprint: ${err.message}`);
+  const handleCardKeyDown = (e: React.KeyboardEvent, issue: any) => {
+    if (!canTransition) return;
+    const isGrabbingKey = e.key === ' ';
+    if (isGrabbingKey && (e.target as HTMLElement).tagName !== 'BUTTON') {
+      e.preventDefault();
+      if (grabbedId === issue.id) {
+        setGrabbedId(null);
+        setLiveAnnouncement(`Released ${issue.issue_key}`);
+      } else {
+        setGrabbedId(issue.id);
+        setLiveAnnouncement(
+          `Grabbed ${issue.issue_key}. Use Left or Right Arrow keys to move columns, Space to release.`
+        );
+      }
+      return;
+    }
+
+    if (grabbedId === issue.id) {
+      const idx = COLUMNS.findIndex((c) => c.id === issue.status);
+      if (e.key === 'ArrowRight' && idx < COLUMNS.length - 1) {
+        e.preventDefault();
+        moveIssue(issue, COLUMNS[idx + 1].id);
+      } else if (e.key === 'ArrowLeft' && idx > 0) {
+        e.preventDefault();
+        moveIssue(issue, COLUMNS[idx - 1].id);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setGrabbedId(null);
+        setLiveAnnouncement(`Cancelled move for ${issue.issue_key}`);
+      }
     }
   };
 
-  const getPriorityBadge = (priority: string) => {
-    switch (priority) {
-      case 'urgent':
-        return <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[10px] font-bold uppercase flex items-center gap-1"><Flame className="w-2.5 h-2.5 text-rose-400" /> Urgent</span>;
-      case 'high':
-        return <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-semibold">High</span>;
-      case 'medium':
-        return <span className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 text-[10px]">Medium</span>;
-      default:
-        return <span className="px-1.5 py-0.5 rounded bg-slate-500/20 text-slate-300 text-[10px]">Low</span>;
-    }
-  };
+  const renderIssueCard = (issue: any) => {
+    const colIndex = COLUMNS.findIndex((c) => c.id === issue.status);
+    const isGrabbed = grabbedId === issue.id;
+    const isOverdue = Boolean(issue.due_date && issue.due_date.slice(0, 10) < todayIso && issue.status !== 'done');
 
-  const getTypeIcon = (type: string) => {
-    switch (type) {
-      case 'epic':
-        return <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 text-[10px] font-bold">⚡ EPIC</span>;
-      case 'bug':
-        return <span className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-bold">🐞 BUG</span>;
-      case 'story':
-        return <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">📖 STORY</span>;
-      default:
-        return <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-bold">✓ TASK</span>;
-    }
-  };
-
-  return (
-    <div className="flex-1 flex flex-col h-full overflow-hidden bg-[#0B0F17]">
-      {/* Sprint Header & Filter Bar */}
-      <div className="p-4 border-b border-white/10 space-y-3">
-        {/* Active Sprint Banner */}
-        {activeSprint && (
-          <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-gradient-to-r from-indigo-900/30 via-indigo-800/10 to-transparent border border-indigo-500/30">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-lg bg-indigo-600/30 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
-                <Play className="w-4 h-4 fill-indigo-400" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-bold text-white tracking-tight">{activeSprint.name}</h2>
-                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold uppercase tracking-wider border border-emerald-500/30">
-                    Active Sprint
-                  </span>
-                </div>
-                {activeSprint.goal && (
-                  <p className="text-xs text-slate-300 mt-0.5 italic">{activeSprint.goal}</p>
-                )}
-              </div>
+    return (
+      <div
+        key={issue.id}
+        tabIndex={0}
+        role="article"
+        aria-label={`${issue.issue_key}: ${issue.title}`}
+        draggable={canTransition}
+        onDragStart={() => setDraggedId(issue.id)}
+        onDragEnd={() => setDraggedId(null)}
+        onKeyDown={(e) => handleCardKeyDown(e, issue)}
+        className={`rounded-xl border p-3 bg-[var(--surface-2)] transition-all space-y-2.5 focus:outline-none focus:ring-2 focus:ring-[#4F7CFF] ${
+          isGrabbed
+            ? 'border-[#4F7CFF] ring-2 ring-[#4F7CFF]/50 shadow-lg'
+            : 'border-[var(--border)] hover:border-[var(--border-strong)]'
+        } ${canTransition ? 'cursor-grab active:cursor-grabbing' : ''}`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="font-mono text-[11px] font-semibold text-[#7EA3FF]">{issue.issue_key}</span>
+            <Badge tone="neutral">{issue.task_category || issue.type}</Badge>
+          </div>
+          {canTransition && (
+            <div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                disabled={colIndex <= 0}
+                onClick={() => moveIssue(issue, COLUMNS[colIndex - 1].id)}
+                aria-label={`Move ${issue.issue_key} left`}
+                className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-25"
+              >
+                <ArrowLeft className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                disabled={colIndex >= COLUMNS.length - 1}
+                onClick={() => moveIssue(issue, COLUMNS[colIndex + 1].id)}
+                aria-label={`Move ${issue.issue_key} right`}
+                className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-25"
+              >
+                <ArrowRight className="w-3 h-3" />
+              </button>
             </div>
+          )}
+        </div>
 
-            <div className="flex items-center gap-2">
-              {currentRole !== 'Guest' && (
-                <button
-                  onClick={() => setCompletingSprint(activeSprint)}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-semibold text-emerald-300 transition flex items-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Complete Sprint</span>
-                </button>
-              )}
-            </div>
+        <button
+          type="button"
+          onClick={() => onSelectIssue(issue)}
+          className="text-left block w-full text-xs font-semibold text-[var(--text-primary)] hover:text-[#7EA3FF] leading-snug line-clamp-2"
+        >
+          {issue.title}
+        </button>
+
+        {issue.labels && issue.labels.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {issue.labels.slice(0, 3).map((lbl: string) => (
+              <span
+                key={lbl}
+                className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-3)] text-[var(--text-secondary)]"
+              >
+                #{lbl}
+              </span>
+            ))}
           </div>
         )}
 
-        {/* Filters and Create Issue button */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 flex-1 max-w-md">
-            <div className="relative w-full">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Filter issues by key or title..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-white/[0.04] border border-white/10 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition"
-              />
-            </div>
-
-            <select
-              value={filterPriority}
-              onChange={(e) => setFilterPriority(e.target.value)}
-              className="bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-300 focus:outline-none focus:border-indigo-500 transition"
-            >
-              <option value="all">All Priorities</option>
-              <option value="urgent">Urgent</option>
-              <option value="high">High</option>
-              <option value="medium">Medium</option>
-              <option value="low">Low</option>
-            </select>
+        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border)]">
+          <div className="flex items-center gap-1.5">
+            <PriorityBadge priority={issue.priority} />
+            {issue.estimate_points != null && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-3)] text-[var(--text-secondary)] font-mono">
+                {issue.estimate_points}pt
+              </span>
+            )}
           </div>
+          <div className="flex items-center gap-1.5">
+            {issue.due_date && (
+              <span
+                className={`text-[10px] inline-flex items-center gap-0.5 ${
+                  isOverdue ? 'text-[#F0738A] font-semibold' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                <Calendar className="w-2.5 h-2.5" />
+                {issue.due_date.slice(5, 10)}
+              </span>
+            )}
+            {issue.assignee_name && <Avatar name={issue.assignee_name} size="xs" />}
+          </div>
+        </div>
+      </div>
+    );
+  };
 
-          {currentRole !== 'Guest' && (
-            <button
-              onClick={onOpenCreateIssue}
-              className="flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white shadow-lg shadow-indigo-600/25 transition"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Create Issue</span>
-            </button>
+  return (
+    <div className="space-y-4">
+      <div role="status" aria-live="polite" className="sr-only">
+        {liveAnnouncement}
+      </div>
+
+      {/* Board Filter & Controls */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 flex-1">
+          <SearchInput
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onClear={() => setSearch('')}
+            placeholder={`Search ${project?.key || ''} board…`}
+          />
+          <Select
+            aria-label="Filter by assignee"
+            value={assigneeFilter}
+            onChange={(e) => setAssigneeFilter(e.target.value)}
+            options={[
+              { value: 'all', label: 'All assignees' },
+              { value: 'unassigned', label: 'Unassigned' },
+              ...uniqueAssignees.map(([id, name]) => ({ value: id, label: name })),
+            ]}
+          />
+          <Select
+            aria-label="Filter by priority"
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}
+            options={[
+              { value: 'all', label: 'All priorities' },
+              { value: 'urgent', label: 'Urgent' },
+              { value: 'high', label: 'High' },
+              { value: 'medium', label: 'Medium' },
+              { value: 'low', label: 'Low' },
+            ]}
+          />
+          <Select
+            aria-label="Filter by label"
+            value={labelFilter}
+            onChange={(e) => setLabelFilter(e.target.value)}
+            options={[
+              { value: 'all', label: 'All labels' },
+              ...uniqueLabels.map((l) => ({ value: l, label: `#${l}` })),
+            ]}
+          />
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <Button
+            variant={groupBy === 'priority' ? 'primary' : 'secondary'}
+            size="sm"
+            onClick={() => setGroupBy((g) => (g === 'none' ? 'priority' : 'none'))}
+            leftIcon={<Layers className="w-3.5 h-3.5" />}
+          >
+            {groupBy === 'priority' ? 'Swimlanes: Priority' : 'Group: None'}
+          </Button>
+          {can(currentRole, Permissions.ISSUE_CREATE) && (
+            <Button variant="primary" size="sm" onClick={onCreateIssue} leftIcon={<Plus className="w-3.5 h-3.5" />}>
+              Add Issue
+            </Button>
           )}
         </div>
       </div>
 
-      {/* Kanban Board Columns */}
-      <div className="flex-1 p-4 overflow-x-auto">
-        <div className="grid grid-cols-4 gap-4 min-w-[900px] h-full items-start">
-          {COLUMNS.map((col) => {
-            const colIssues = filteredIssues.filter((i) => i.status === col.id);
+      {canTransition && (
+        <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1.5">
+          <Keyboard className="w-3.5 h-3.5 text-[#4F7CFF]" />
+          <span>Tip: Drag cards between columns, or focus a card and press Space + Arrow keys / inline arrow buttons to transition.</span>
+        </div>
+      )}
 
+      {issues.length === 0 ? (
+        <EmptyState
+          title="Board has no work items yet"
+          description="Create an issue or assign a task into this project to start organizing sprints across the 5 workflow stages."
+          action={
+            can(currentRole, Permissions.ISSUE_CREATE) ? (
+              <Button variant="primary" size="sm" onClick={onCreateIssue}>
+                Create first issue
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : groupBy === 'priority' ? (
+        <div className="space-y-5">
+          {(['urgent', 'high', 'medium', 'low'] as const).map((prio) => {
+            const laneIssues = filteredIssues.filter((i) => i.priority === prio);
+            if (laneIssues.length === 0) return null;
             return (
-              <div
-                key={col.id}
-                onDragOver={handleDragOver}
-                onDrop={(e) => handleDrop(e, col.id)}
-                className={`flex flex-col h-full max-h-[calc(100vh-210px)] rounded-xl bg-slate-900/50 border ${col.color} p-3 transition`}
-              >
-                {/* Column Header */}
-                <div className="flex items-center justify-between pb-3 mb-2 border-b border-white/5">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold uppercase tracking-wider text-slate-200">{col.title}</span>
-                    <span className="w-5 h-5 rounded-full bg-white/10 text-[11px] font-semibold text-slate-300 flex items-center justify-center">
-                      {colIssues.length}
-                    </span>
-                  </div>
+              <div key={prio} className="space-y-2">
+                <div className="flex items-center gap-2 px-1">
+                  <PriorityBadge priority={prio} />
+                  <span className="text-xs text-[var(--text-muted)]">{laneIssues.length} items</span>
                 </div>
-
-                {/* Cards Container */}
-                <div className="flex-1 overflow-y-auto space-y-2.5 pr-1">
-                  {colIssues.map((issue) => (
-                    <div
-                      key={issue.id}
-                      draggable={currentRole !== 'Guest'}
-                      onDragStart={(e) => handleDragStart(e, issue.id)}
-                      onClick={() => onSelectIssue(issue)}
-                      className="glass-card p-3 rounded-xl cursor-pointer hover:border-indigo-500/40 transition select-none group"
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-1.5">
-                        <div className="flex items-center gap-1.5">
-                          {getTypeIcon(issue.type)}
-                          <span className="text-xs font-mono font-semibold text-indigo-400 group-hover:underline">
-                            {issue.issue_key}
+                <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+                  {COLUMNS.map((col) => {
+                    const colItems = laneIssues.filter((i) => i.status === col.id);
+                    return (
+                      <div
+                        key={col.id}
+                        onDragOver={(e: React.DragEvent) => {
+                          if (canTransition) e.preventDefault();
+                        }}
+                        onDrop={() => {
+                          const dragged = issues.find((i) => i.id === draggedId);
+                          if (dragged) moveIssue(dragged, col.id);
+                        }}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--surface-1)] p-2.5 min-h-[120px] space-y-2"
+                      >
+                        <div className="flex items-center justify-between px-1">
+                          <span className="text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
+                            <span className={`w-2 h-2 rounded-full ${col.dot}`} />
+                            {col.title}
                           </span>
+                          <span className="text-[10px] text-[var(--text-muted)]">{colItems.length}</span>
                         </div>
-                        {getPriorityBadge(issue.priority)}
+                        {colItems.map(renderIssueCard)}
                       </div>
-
-                      <h4 className="text-xs font-medium text-slate-200 line-clamp-2 leading-relaxed mb-2.5">
-                        {issue.title}
-                      </h4>
-
-                      <div className="flex items-center justify-between text-[11px] text-slate-400 pt-2 border-t border-white/5">
-                        <div className="flex items-center gap-2">
-                          {issue.estimate_points && (
-                            <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300 text-[10px] font-mono">
-                              {issue.estimate_points} pts
-                            </span>
-                          )}
-                          {issue.due_date && (
-                            <span className="flex items-center gap-1 text-[10px] text-slate-400">
-                              <Calendar className="w-3 h-3 text-slate-500" />
-                              {issue.due_date}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="w-6 h-6 rounded-full bg-slate-700 border border-white/10 flex items-center justify-center text-xs" title={issue.assignee_name || 'Unassigned'}>
-                          {issue.assignee_avatar || (issue.assignee_name ? issue.assignee_name[0] : '👤')}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-
-                  {colIssues.length === 0 && (
-                    <div className="h-24 rounded-lg border border-dashed border-white/10 flex items-center justify-center text-xs text-slate-500">
-                      Drop cards here
-                    </div>
-                  )}
+                    );
+                  })}
                 </div>
               </div>
             );
           })}
         </div>
-      </div>
+      ) : (
+        <div className="flex gap-3.5 overflow-x-auto pb-2 snap-x">
+          {COLUMNS.map((col) => {
+            const colIssues = filteredIssues.filter((i) => i.status === col.id);
+            return (
+              <section
+                key={col.id}
+                aria-label={`${col.title} column`}
+                onDragOver={(e: React.DragEvent) => {
+                  if (canTransition) e.preventDefault();
+                }}
+                onDrop={() => {
+                  const dragged = issues.find((i) => i.id === draggedId);
+                  if (dragged) moveIssue(dragged, col.id);
+                }}
+                className="w-72 shrink-0 snap-start rounded-xl border border-[var(--border)] bg-[var(--surface-1)] flex flex-col max-h-[calc(100vh-18rem)]"
+              >
+                <div className="px-3.5 py-2.5 border-b border-[var(--border)] bg-[var(--surface-2)]/70 rounded-t-xl flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${col.dot}`} />
+                    <h3 className="text-xs font-bold text-[var(--text-primary)]">{col.title}</h3>
+                  </div>
+                  <Badge tone="neutral">{colIssues.length}</Badge>
+                </div>
 
-      {/* Complete Sprint Modal */}
-      {completingSprint && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-[#131B2E] border border-white/10 p-5 space-y-4 shadow-2xl">
-            <h3 className="text-sm font-bold text-white flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-              Complete Sprint: {completingSprint.name}
-            </h3>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Completing this sprint will automatically mark all closed work as done, and carry over any incomplete issues back to the backlog or next sprint.
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                onClick={() => setCompletingSprint(null)}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-300"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleCompleteSprint}
-                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shadow-lg shadow-emerald-600/30"
-              >
-                Confirm & Complete
-              </button>
-            </div>
-          </div>
+                <div className="p-2.5 space-y-2.5 overflow-y-auto flex-1 min-h-[220px]">
+                  {colIssues.length === 0 ? (
+                    <div className="h-24 rounded-lg border border-dashed border-[var(--border)] flex items-center justify-center text-[11px] text-[var(--text-muted)]">
+                      Drop issue here
+                    </div>
+                  ) : (
+                    colIssues.map(renderIssueCard)
+                  )}
+                </div>
+              </section>
+            );
+          })}
         </div>
       )}
     </div>

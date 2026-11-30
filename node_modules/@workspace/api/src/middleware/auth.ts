@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { rawDb } from '../db/index.js';
 import { can, Permission, SystemRole } from '@workspace/shared';
+import { RequestWithContext } from './requestContext.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -9,9 +10,10 @@ export interface AuthenticatedUser {
   avatarUrl?: string;
   isEmailVerified: boolean;
   mfaEnabled: boolean;
+  isActive: boolean;
 }
 
-export interface AuthenticatedRequest extends Request {
+export interface AuthenticatedRequest extends RequestWithContext {
   session?: {
     id: string;
     token: string;
@@ -27,14 +29,17 @@ export interface AuthenticatedRequest extends Request {
   };
 }
 
-// In-memory rate limiter tracking failed attempts per IP / identifier
 interface RateLimitRecord {
   count: number;
   lockedUntil?: number;
 }
 const failedAttemptsMap = new Map<string, RateLimitRecord>();
 
-export function checkRateLimit(key: string, maxAttempts = 5, lockWindowMs = 15 * 60 * 1000): { allowed: boolean; waitSeconds?: number } {
+export function checkRateLimit(
+  key: string,
+  _maxAttempts = 5,
+  _lockWindowMs = 15 * 60 * 1000
+): { allowed: boolean; waitSeconds?: number } {
   const now = Date.now();
   const record = failedAttemptsMap.get(key);
 
@@ -45,10 +50,18 @@ export function checkRateLimit(key: string, maxAttempts = 5, lockWindowMs = 15 *
     };
   }
 
+  if (record?.lockedUntil && record.lockedUntil <= now) {
+    failedAttemptsMap.delete(key);
+  }
+
   return { allowed: true };
 }
 
-export function recordFailedAttempt(key: string, maxAttempts = 5, lockWindowMs = 15 * 60 * 1000): void {
+export function recordFailedAttempt(key: string, maxAttempts = 5, lockWindowMs = 15 * 60 * 1000): {
+  attempts: number;
+  lockedUntil?: number;
+  waitSeconds?: number;
+} {
   const now = Date.now();
   const record = failedAttemptsMap.get(key) || { count: 0 };
   record.count += 1;
@@ -57,6 +70,11 @@ export function recordFailedAttempt(key: string, maxAttempts = 5, lockWindowMs =
     record.lockedUntil = now + lockWindowMs;
   }
   failedAttemptsMap.set(key, record);
+  return {
+    attempts: record.count,
+    lockedUntil: record.lockedUntil,
+    waitSeconds: record.lockedUntil ? Math.ceil((record.lockedUntil - now) / 1000) : undefined,
+  };
 }
 
 export function resetRateLimit(key: string): void {
@@ -67,7 +85,7 @@ export function resetRateLimit(key: string): void {
  * Global authentication & tenant context middleware.
  * Inspects session cookie (__Host-session, session) or Authorization header.
  */
-export function authMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export function authMiddleware(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
   const sessionToken =
     req.cookies?.['__Host-session'] ||
     req.cookies?.['session'] ||
@@ -80,8 +98,8 @@ export function authMiddleware(req: AuthenticatedRequest, res: Response, next: N
   try {
     const sessionStmt = rawDb.prepare(`
       SELECT s.id as session_id, s.token, s.tenant_id, s.user_id, s.expires_at,
-             u.id as u_id, u.email, u.full_name, u.avatar_url, u.is_email_verified, u.mfa_enabled,
-             m.id as m_id, m.role
+             u.id as u_id, u.email, u.full_name, u.avatar_url, u.is_email_verified, u.mfa_enabled, u.is_active as user_active,
+             m.id as m_id, m.role, m.is_active as member_active
       FROM sessions s
       JOIN users u ON s.user_id = u.id
       JOIN memberships m ON m.tenant_id = s.tenant_id AND m.user_id = u.id
@@ -100,23 +118,28 @@ export function authMiddleware(req: AuthenticatedRequest, res: Response, next: N
       avatar_url?: string;
       is_email_verified: number;
       mfa_enabled: number;
+      user_active: number;
       m_id: string;
       role: SystemRole;
+      member_active: number;
     } | undefined;
 
     if (!result) {
       return next();
     }
 
-    const now = new Date();
-    const expiresAt = new Date(result.expires_at);
-    if (now > expiresAt) {
-      // Session expired, remove it
+    if (!result.user_active || !result.member_active) {
       rawDb.prepare('DELETE FROM sessions WHERE id = ?').run(result.session_id);
       return next();
     }
 
-    // Update last seen
+    const now = new Date();
+    const expiresAt = new Date(result.expires_at);
+    if (now > expiresAt) {
+      rawDb.prepare('DELETE FROM sessions WHERE id = ?').run(result.session_id);
+      return next();
+    }
+
     rawDb.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now.toISOString(), result.session_id);
 
     req.session = {
@@ -133,6 +156,7 @@ export function authMiddleware(req: AuthenticatedRequest, res: Response, next: N
       avatarUrl: result.avatar_url,
       isEmailVerified: Boolean(result.is_email_verified),
       mfaEnabled: Boolean(result.mfa_enabled),
+      isActive: Boolean(result.user_active),
     };
 
     req.tenantId = result.tenant_id;
@@ -157,6 +181,7 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
       error: 'Unauthorized',
       code: 'AUTH_REQUIRED',
       message: 'Authentication session required for this resource.',
+      requestId: req.requestId,
     });
   }
   next();
@@ -172,6 +197,7 @@ export function requirePermission(permission: Permission) {
         error: 'Forbidden',
         code: 'INSUFFICIENT_PERMISSIONS',
         message: `Action requires permission: ${permission}. Current role '${req.role || 'None'}' lacks authorization.`,
+        requestId: req.requestId,
       });
     }
     next();

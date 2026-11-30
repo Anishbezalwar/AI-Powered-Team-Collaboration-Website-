@@ -1,164 +1,117 @@
 import React, { useState } from 'react';
-import { Hash, Lock, FolderKanban, CheckCircle2, X } from 'lucide-react';
+import { Hash, Lock } from 'lucide-react';
 import { api } from '../api.js';
+import { Button, Input, Modal, Textarea, useToast } from './ui/index.js';
 
 interface CreateChannelModalProps {
-  projects: any[];
+  open: boolean;
   onClose: () => void;
-  onCreated: (newChannel: any) => void;
+  onCreated: (channel: any) => void;
 }
 
-export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({
-  projects,
-  onClose,
-  onCreated,
-}) => {
+export const CreateChannelModal: React.FC<CreateChannelModalProps> = ({ open, onClose, onCreated }) => {
+  const { pushToast } = useToast();
   const [name, setName] = useState('');
   const [topic, setTopic] = useState('');
   const [isPrivate, setIsPrivate] = useState(false);
-  const [projectId, setProjectId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    const slug = name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '');
+
+    if (slug.length < 2) {
+      setError('Channel name must contain at least 2 alphanumeric characters.');
+      return;
+    }
+
     setLoading(true);
-
     try {
-      const channel = await api.channels.create({
-        name: name.toLowerCase().replace(/\s+/g, '-'),
-        topic,
+      const created = await api.channels.create({
+        name: slug,
+        topic: topic.trim(),
         isPrivate,
-        projectId: projectId || undefined,
       });
-
-      onCreated(channel);
+      pushToast({ tone: 'success', title: `#${created.name} created` });
+      setName('');
+      setTopic('');
+      setIsPrivate(false);
+      onCreated(created);
       onClose();
     } catch (err: any) {
-      setError(err.message || 'Failed to create channel');
+      setError(err?.message || 'Unable to create channel.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl bg-[#131B2E] border border-white/10 p-6 space-y-5 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
-              <Hash className="w-4 h-4" />
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-white">Create Lark Team Channel</h3>
-              <p className="text-[11px] text-slate-400">Collaborate with real-time messaging & huddles</p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition"
-          >
-            <X className="w-4 h-4" />
-          </button>
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Create Channel"
+      subtitle="Focused realtime messaging room with threads, pins, and task conversion"
+      size="md"
+      mobileSheet
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={loading}>
+            Cancel
+          </Button>
+          <Button type="submit" form="create-channel-form" variant="primary" size="sm" loading={loading}>
+            Create channel
+          </Button>
         </div>
-
+      }
+    >
+      <form id="create-channel-form" onSubmit={handleSubmit} className="space-y-4">
         {error && (
-          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+          <div role="alert" className="rounded-lg border border-[#D95870]/40 bg-[#D95870]/10 px-3 py-2 text-xs text-[#F4A2B1]">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <Input
+          label="Channel name"
+          required
+          leftIcon={isPrivate ? <Lock className="w-3.5 h-3.5" /> : <Hash className="w-3.5 h-3.5" />}
+          placeholder="e.g. release-readiness"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          hint="Lowercase letters, numbers, and dashes."
+          autoFocus
+        />
+
+        <Textarea
+          label="Topic / Purpose"
+          rows={2}
+          placeholder="What decisions or updates belong here?"
+          value={topic}
+          onChange={(e) => setTopic(e.target.value)}
+        />
+
+        <label className="flex items-start gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={isPrivate}
+            onChange={(e) => setIsPrivate(e.target.checked)}
+            className="mt-0.5 rounded"
+          />
           <div>
-            <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
-              Channel Name <span className="text-indigo-400">*</span>
-            </label>
-            <div className="relative">
-              <span className="absolute left-3 top-2.5 text-xs text-slate-500 font-mono">#</span>
-              <input
-                type="text"
-                required
-                placeholder="e.g. backend-sprints"
-                value={name}
-                onChange={(e) => setName(e.target.value.toLowerCase().replace(/[^a-z0-9-_]/g, '-'))}
-                className="w-full pl-7 pr-3 py-2 bg-white/[0.04] border border-white/10 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition font-mono"
-              />
+            <div className="text-xs font-semibold text-[var(--text-primary)]">Private channel</div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              Only invited members and workspace admins can view or post messages.
             </div>
           </div>
-
-          <div>
-            <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
-              Channel Topic & Purpose
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. Architecture decisions and release coordination"
-              value={topic}
-              onChange={(e) => setTopic(e.target.value)}
-              className="w-full px-3 py-2 bg-white/[0.04] border border-white/10 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition"
-            />
-          </div>
-
-          <div>
-            <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
-              Link to Agile Project (Optional)
-            </label>
-            <select
-              value={projectId}
-              onChange={(e) => setProjectId(e.target.value)}
-              className="w-full px-3 py-2 bg-white/[0.04] border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-indigo-500 transition"
-            >
-              <option value="">No linked project</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} ({p.key})
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Privacy Toggle */}
-          <div className="p-3 rounded-xl bg-white/[0.02] border border-white/10 flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 rounded-lg bg-white/5 text-amber-400">
-                <Lock className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="text-xs font-semibold text-white">Private Channel</div>
-                <div className="text-[11px] text-slate-400">Only invited organization members can view and join</div>
-              </div>
-            </div>
-            <label className="relative inline-flex items-center cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isPrivate}
-                onChange={(e) => setIsPrivate(e.target.checked)}
-                className="sr-only peer"
-              />
-              <div className="w-9 h-5 bg-white/10 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
-            </label>
-          </div>
-
-          <div className="flex justify-end gap-2 pt-3 border-t border-white/10">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-4 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-slate-300 transition"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={loading || !name.trim()}
-              className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-semibold text-white shadow-lg shadow-indigo-600/30 transition flex items-center gap-1.5"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{loading ? 'Creating...' : 'Create Channel'}</span>
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        </label>
+      </form>
+    </Modal>
   );
 };

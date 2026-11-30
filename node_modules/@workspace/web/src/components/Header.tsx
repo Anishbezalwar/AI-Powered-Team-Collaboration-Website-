@@ -9,12 +9,14 @@ import {
   KeyRound,
   CheckCircle2,
   ChevronDown,
-  Sparkles,
   Zap,
   Video,
+  Bell,
+  Plus,
+  Kanban,
+  FileText,
+  MessageSquare,
 } from 'lucide-react';
-
-import { AnixLogo } from './AnixLogo.js';
 
 interface HeaderProps {
   currentTenant: any;
@@ -28,8 +30,19 @@ interface HeaderProps {
   onOpenMfa: () => void;
   onOpenSessions: () => void;
   onStartInstantMeeting?: () => void;
+  onCreateIssue?: () => void;
+  onAssignTask?: () => void;
+  onCreateChannel?: () => void;
+  onCreateDocument?: () => void;
   onLogout: () => void;
 }
+
+const ROLE_COLORS: Record<string, string> = {
+  Owner:  '#4F7CFF',
+  Admin:  '#9270F8',
+  Member: '#17A879',
+  Guest:  '#8190A5',
+};
 
 export const Header: React.FC<HeaderProps> = ({
   currentTenant,
@@ -43,217 +56,338 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenMfa,
   onOpenSessions,
   onStartInstantMeeting,
+  onCreateIssue,
+  onAssignTask,
+  onCreateChannel,
+  onCreateDocument,
   onLogout,
 }) => {
-  const [tenantDropdownOpen, setTenantDropdownOpen] = useState(false);
-  const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
-  const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
+  const [tenantOpen,  setTenantOpen]  = useState(false);
+  const [roleOpen,    setRoleOpen]    = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [createOpen,  setCreateOpen]  = useState(false);
 
   const roles = ['Owner', 'Admin', 'Member', 'Guest'];
+  const tenants = [
+    { id: '11111111-1111-1111-1111-111111111111', name: 'Acme Corporation',  initial: 'AC' },
+    { id: '22222222-2222-2222-2222-222222222222', name: 'Stark Industries',  initial: 'SI' },
+  ];
+
+  const closeAll = () => {
+    setTenantOpen(false);
+    setRoleOpen(false);
+    setProfileOpen(false);
+    setCreateOpen(false);
+  };
+
+  const userInitials = currentUser?.fullName
+    ?.split(' ')
+    .map((n: string) => n[0])
+    .slice(0, 2)
+    .join('') || '?';
+
+  const roleColor = ROLE_COLORS[currentRole] || '#8190A5';
 
   return (
-    <header className="h-14 border-b border-white/10 bg-[#0E131F]/90 backdrop-blur-md px-4 flex items-center justify-between sticky top-0 z-40">
-      {/* Left: Brand & Tenant Switcher */}
-      <div className="flex items-center gap-3">
-        <AnixLogo size="sm" showSubtitle={false} showBadge={true} />
-
-        <div className="h-4 w-px bg-white/10 mx-1" />
+    <header
+      className="shrink-0 flex items-center justify-between px-4 z-40"
+      style={{
+        height: 56,
+        background: 'rgba(8,13,22,0.92)',
+        borderBottom: '1px solid var(--border)',
+        backdropFilter: 'blur(16px)',
+        WebkitBackdropFilter: 'blur(16px)',
+        position: 'sticky',
+        top: 0,
+      }}
+    >
+      {/* ── LEFT: Tenant + Role ── */}
+      <div className="flex items-center gap-2">
 
         {/* Tenant Switcher */}
         <div className="relative">
           <button
-            onClick={() => {
-              setTenantDropdownOpen(!tenantDropdownOpen);
-              setRoleDropdownOpen(false);
-              setProfileDropdownOpen(false);
-            }}
-            className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-xs font-medium text-slate-200 transition"
+            onClick={() => { setTenantOpen(!tenantOpen); setRoleOpen(false); setProfileOpen(false); setCreateOpen(false); }}
+            className="flex items-center gap-2 btn btn-ghost btn-sm"
+            style={{ fontSize: 13 }}
           >
-            <Building2 className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="max-w-[130px] truncate">{currentTenant?.name || 'Organization'}</span>
-            <ChevronDown className="w-3 h-3 text-slate-400" />
+            <div
+              className="w-5 h-5 rounded flex items-center justify-center text-xs font-bold shrink-0"
+              style={{ background: 'linear-gradient(135deg,#4F7CFF,#9270F8)', color: '#fff' }}
+            >
+              {currentTenant?.name?.[0] || 'A'}
+            </div>
+            <span
+              className="hidden sm:inline truncate max-w-28"
+              style={{ color: 'var(--text-secondary)', fontSize: 13 }}
+            >
+              {currentTenant?.name || 'Organization'}
+            </span>
+            <ChevronDown
+              className="w-3 h-3 transition-transform"
+              style={{
+                color: 'var(--text-muted)',
+                transform: tenantOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+              }}
+            />
           </button>
 
-          {tenantDropdownOpen && (
-            <div className="absolute left-0 mt-2 w-56 rounded-xl bg-[#131B2E] border border-white/10 shadow-2xl p-1 z-50">
-              <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Switch Organization (Multi-Tenancy)
+          {tenantOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={closeAll} />
+              <div className="dropdown-menu absolute left-0 mt-1 z-50">
+                <div className="dropdown-label">Switch Organization</div>
+                {tenants.map((t) => {
+                  const isCurrent = currentTenant?.id === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      onClick={() => { onSwitchTenant(t.id); closeAll(); }}
+                      className="dropdown-item w-full"
+                      style={isCurrent ? { color: 'var(--brand-blue)', fontWeight: 600 } : {}}
+                    >
+                      <div
+                        className="w-5 h-5 rounded flex items-center justify-center text-xs font-bold shrink-0"
+                        style={{ background: 'linear-gradient(135deg,#4F7CFF,#9270F8)', color: '#fff' }}
+                      >
+                        {t.initial}
+                      </div>
+                      <span className="truncate">{t.name}</span>
+                      {isCurrent && <CheckCircle2 className="ml-auto w-3.5 h-3.5 shrink-0" style={{ color: 'var(--brand-blue)' }} />}
+                    </button>
+                  );
+                })}
               </div>
-              <button
-                onClick={() => {
-                  onSwitchTenant('11111111-1111-1111-1111-111111111111');
-                  setTenantDropdownOpen(false);
-                }}
-                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs text-left transition ${
-                  currentTenant?.id === '11111111-1111-1111-1111-111111111111'
-                    ? 'bg-indigo-600/20 text-indigo-300 font-medium'
-                    : 'text-slate-300 hover:bg-white/[0.06]'
-                }`}
-              >
-                <span>Acme Corporation</span>
-                {currentTenant?.id === '11111111-1111-1111-1111-111111111111' && (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-indigo-400" />
-                )}
-              </button>
-              <button
-                onClick={() => {
-                  onSwitchTenant('22222222-2222-2222-2222-222222222222');
-                  setTenantDropdownOpen(false);
-                }}
-                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs text-left transition ${
-                  currentTenant?.id === '22222222-2222-2222-2222-222222222222'
-                    ? 'bg-indigo-600/20 text-indigo-300 font-medium'
-                    : 'text-slate-300 hover:bg-white/[0.06]'
-                }`}
-              >
-                <span>Stark Industries</span>
-                {currentTenant?.id === '22222222-2222-2222-2222-222222222222' && (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-indigo-400" />
-                )}
-              </button>
-            </div>
+            </>
           )}
         </div>
+
+        <div className="divider-v h-4" />
 
         {/* Role Simulator */}
         <div className="relative">
           <button
-            onClick={() => {
-              setRoleDropdownOpen(!roleDropdownOpen);
-              setTenantDropdownOpen(false);
-              setProfileDropdownOpen(false);
+            onClick={() => { setRoleOpen(!roleOpen); setTenantOpen(false); setProfileOpen(false); setCreateOpen(false); }}
+            className="flex items-center gap-1.5 btn btn-sm"
+            style={{
+              background: `${roleColor}14`,
+              color: roleColor,
+              borderColor: `${roleColor}28`,
+              fontSize: 12,
+              padding: '4px 10px',
             }}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-xs font-medium text-emerald-300 transition"
           >
-            <Users className="w-3.5 h-3.5" />
-            <span>Role: <strong>{currentRole}</strong></span>
-            <ChevronDown className="w-3 h-3 text-emerald-400" />
+            <Users className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              <span style={{ opacity: 0.7 }}>Role: </span>
+              <strong>{currentRole}</strong>
+            </span>
+            <ChevronDown
+              className="w-3 h-3"
+              style={{ transform: roleOpen ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 160ms' }}
+            />
           </button>
 
-          {roleDropdownOpen && (
-            <div className="absolute left-0 mt-2 w-48 rounded-xl bg-[#131B2E] border border-white/10 shadow-2xl p-1 z-50">
-              <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                Simulate RBAC Role
+          {roleOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={closeAll} />
+              <div className="dropdown-menu absolute left-0 mt-1 z-50" style={{ minWidth: 160 }}>
+                <div className="dropdown-label">Simulate Role (RBAC)</div>
+                {roles.map((r) => {
+                  const rColor = ROLE_COLORS[r] || '#8190A5';
+                  return (
+                    <button
+                      key={r}
+                      onClick={() => { onSwitchRole(r); closeAll(); }}
+                      className="dropdown-item w-full"
+                      style={currentRole === r ? { color: rColor, fontWeight: 600 } : {}}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ background: rColor }}
+                      />
+                      {r}
+                      {currentRole === r && <CheckCircle2 className="ml-auto w-3.5 h-3.5" style={{ color: rColor }} />}
+                    </button>
+                  );
+                })}
               </div>
-              {roles.map((r) => (
-                <button
-                  key={r}
-                  onClick={() => {
-                    onSwitchRole(r);
-                    setRoleDropdownOpen(false);
-                  }}
-                  className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-left transition ${
-                    currentRole === r ? 'bg-emerald-600/20 text-emerald-300 font-semibold' : 'text-slate-300 hover:bg-white/[0.06]'
-                  }`}
-                >
-                  <span>{r}</span>
-                  {currentRole === r && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
-                </button>
-              ))}
-            </div>
+            </>
           )}
         </div>
       </div>
 
-      {/* Center: Search & Command Palette Trigger */}
+      {/* ── CENTER: Global Search ── */}
       <button
         onClick={onOpenSearch}
-        className="hidden md:flex items-center gap-3 px-3 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/10 text-xs text-slate-400 hover:text-slate-200 transition w-72"
+        className="hidden md:flex items-center gap-3 transition"
+        style={{
+          background: 'var(--surface-2)',
+          border: '1px solid var(--border)',
+          borderRadius: 'var(--radius-control)',
+          padding: '7px 14px',
+          fontSize: 13,
+          color: 'var(--text-disabled)',
+          width: 280,
+          cursor: 'pointer',
+        }}
+        onMouseEnter={(e) => {
+          (e.currentTarget as HTMLButtonElement).style.borderColor = 'var(--border-strong)';
+          (e.currentTarget as HTMLButtonElement).style.color = 'var(--text-muted)';
+        }}
+        onMouseLeave={(e) => {
+          (e.currentTarget as HTMLButtonElement).style.borderColor = 'var(--border)';
+          (e.currentTarget as HTMLButtonElement).style.color = 'var(--text-disabled)';
+        }}
       >
-        <Search className="w-3.5 h-3.5 text-slate-400" />
-        <span className="flex-1 text-left">Search issues, messages, docs...</span>
-        <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono text-slate-300">Ctrl K</kbd>
+        <Search className="w-3.5 h-3.5 shrink-0" />
+        <span className="flex-1 text-left truncate">Search issues, messages, docs…</span>
+        <kbd>Ctrl K</kbd>
       </button>
 
-      {/* Right: Security, WebSocket, Profile */}
-      <div className="flex items-center gap-2.5">
-        {/* Live sync pill */}
-        <div className="flex items-center gap-1.5 px-2 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-[11px] text-emerald-400 font-medium">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-          <span className="hidden sm:inline">Live Sync</span>
-        </div>
+      {/* ── RIGHT: Actions ── */}
+      <div className="flex items-center gap-2">
 
-        {/* Global Meet Now Button */}
+        {/* Meet Now */}
         {onStartInstantMeeting && (
           <button
             onClick={onStartInstantMeeting}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-indigo-600 hover:from-emerald-500 hover:to-indigo-500 border border-emerald-500/30 text-xs font-semibold text-white shadow-md shadow-emerald-600/20 transition"
-            title="Start instant video huddle"
+            className="btn btn-success btn-sm"
+            style={{ fontSize: 12 }}
           >
             <Video className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Meet Now</span>
           </button>
         )}
 
-        {/* Security Shield & Penetration Test Center Button */}
-        <button
-          onClick={onOpenSecurity}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 text-xs font-medium text-indigo-300 transition"
-          title="Security, Audit & Cross-Tenant Penetration Scanner"
-        >
-          <Shield className="w-3.5 h-3.5 text-indigo-400" />
-          <span className="hidden sm:inline">Security Center</span>
-        </button>
-
-        {/* Profile Avatar & Menu */}
+        {/* Quick Create */}
         <div className="relative">
           <button
-            onClick={() => {
-              setProfileDropdownOpen(!profileDropdownOpen);
-              setTenantDropdownOpen(false);
-              setRoleDropdownOpen(false);
-            }}
-            className="flex items-center gap-2 p-1 rounded-lg hover:bg-white/[0.06] transition"
+            onClick={() => { setCreateOpen(!createOpen); setTenantOpen(false); setRoleOpen(false); setProfileOpen(false); }}
+            className="btn btn-primary btn-sm"
+            style={{ fontSize: 12 }}
           >
-            <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-indigo-500 to-purple-600 flex items-center justify-center text-sm shadow">
-              {currentUser?.avatarUrl || '👤'}
-            </div>
-            <span className="hidden lg:inline text-xs font-medium text-slate-200">{currentUser?.fullName}</span>
-            <ChevronDown className="w-3 h-3 text-slate-400" />
+            <Plus className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Create</span>
           </button>
 
-          {profileDropdownOpen && (
-            <div className="absolute right-0 mt-2 w-56 rounded-xl bg-[#131B2E] border border-white/10 shadow-2xl p-1 z-50">
-              <div className="px-3 py-2 border-b border-white/10 mb-1">
-                <div className="text-xs font-semibold text-white truncate">{currentUser?.fullName}</div>
-                <div className="text-[11px] text-slate-400 truncate">{currentUser?.email}</div>
+          {createOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={closeAll} />
+              <div className="dropdown-menu absolute right-0 mt-1 z-50" style={{ minWidth: 200 }}>
+                <div className="dropdown-label">Create New</div>
+                {onAssignTask && (currentRole === 'Owner' || currentRole === 'Admin') && (
+                  <button onClick={() => { onAssignTask(); closeAll(); }} className="dropdown-item w-full">
+                    <Zap className="w-3.5 h-3.5 shrink-0" style={{ color: '#D88A17' }} />Assign Task
+                  </button>
+                )}
+                <button onClick={() => { onCreateIssue?.(); closeAll(); }} className="dropdown-item w-full">
+                  <Kanban className="w-3.5 h-3.5 shrink-0" style={{ color: '#4F7CFF' }} />Issue
+                </button>
+                <button onClick={() => { onCreateChannel?.(); closeAll(); }} className="dropdown-item w-full">
+                  <MessageSquare className="w-3.5 h-3.5 shrink-0" style={{ color: '#22C6D8' }} />Channel
+                </button>
+                <button onClick={() => { onCreateDocument?.(); closeAll(); }} className="dropdown-item w-full">
+                  <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: '#9270F8' }} />Document
+                </button>
               </div>
+            </>
+          )}
+        </div>
 
-              <button
-                onClick={() => {
-                  onOpenSessions();
-                  setProfileDropdownOpen(false);
-                }}
-                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-300 hover:bg-white/[0.06] transition"
-              >
-                <Smartphone className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Active Sessions ({`Revoke Devices`})</span>
-              </button>
+        {/* Security */}
+        <button
+          onClick={onOpenSecurity}
+          className="btn btn-ghost btn-icon"
+          data-tip="Security & Audit Center"
+        >
+          <Shield className="w-4 h-4" style={{ color: '#D88A17' }} />
+        </button>
 
-              <button
-                onClick={() => {
-                  onOpenMfa();
-                  setProfileDropdownOpen(false);
-                }}
-                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-slate-300 hover:bg-white/[0.06] transition"
-              >
-                <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
-                <span>MFA Configuration (TOTP)</span>
-              </button>
-
-              <div className="my-1 border-t border-white/10" />
-
-              <button
-                onClick={() => {
-                  onLogout();
-                  setProfileDropdownOpen(false);
-                }}
-                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-rose-400 hover:bg-rose-500/10 transition"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
-              </button>
+        {/* Profile */}
+        <div className="relative">
+          <button
+            onClick={() => { setProfileOpen(!profileOpen); setTenantOpen(false); setRoleOpen(false); setCreateOpen(false); }}
+            className="flex items-center gap-2 btn btn-ghost btn-sm"
+          >
+            <div
+              className="avatar avatar-sm"
+              style={{ fontSize: 10 }}
+            >
+              {userInitials}
             </div>
+            <span
+              className="hidden lg:inline text-xs font-medium truncate max-w-24"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {currentUser?.fullName}
+            </span>
+            <ChevronDown
+              className="w-3 h-3"
+              style={{ color: 'var(--text-muted)', transform: profileOpen ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 160ms' }}
+            />
+          </button>
+
+          {profileOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={closeAll} />
+              <div className="dropdown-menu absolute right-0 mt-1 z-50" style={{ minWidth: 220 }}>
+                {/* User info */}
+                <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)', marginBottom: 4 }}>
+                  <div className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                    {currentUser?.fullName}
+                  </div>
+                  <div className="text-xs truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                    {currentUser?.email}
+                  </div>
+                  <div className="mt-1.5">
+                    <span
+                      className="chip"
+                      style={{
+                        background: `${roleColor}14`,
+                        color: roleColor,
+                        borderColor: `${roleColor}28`,
+                        fontSize: 10,
+                      }}
+                    >
+                      {currentRole}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  onClick={() => { onOpenSessions(); closeAll(); }}
+                  className="dropdown-item w-full"
+                >
+                  <Smartphone className="w-3.5 h-3.5 shrink-0" style={{ color: '#4F7CFF' }} />
+                  Active Sessions
+                </button>
+                <button
+                  onClick={() => { onOpenMfa(); closeAll(); }}
+                  className="dropdown-item w-full"
+                >
+                  <KeyRound className="w-3.5 h-3.5 shrink-0" style={{ color: '#17A879' }} />
+                  MFA Configuration
+                </button>
+                <button
+                  onClick={() => { onOpenSecurity(); closeAll(); }}
+                  className="dropdown-item w-full"
+                >
+                  <Shield className="w-3.5 h-3.5 shrink-0" style={{ color: '#D88A17' }} />
+                  Security Center
+                </button>
+
+                <div className="dropdown-separator" />
+
+                <button
+                  onClick={() => { onLogout(); closeAll(); }}
+                  className="dropdown-item danger w-full"
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  Sign Out
+                </button>
+              </div>
+            </>
           )}
         </div>
       </div>

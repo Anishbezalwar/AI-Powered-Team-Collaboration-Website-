@@ -1,248 +1,286 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Search,
-  X,
-  Zap,
+  BarChart3,
+  Bell,
+  BookOpen,
+  CheckSquare,
+  FolderKanban,
+  Hash,
+  Home,
   MessageSquare,
-  FileText,
-  Building2,
-  Shield,
-  ArrowRight,
   Plus,
+  Search,
+  Send,
+  Shield,
+  Users,
+  Video,
 } from 'lucide-react';
+import { can, Permissions } from '@workspace/shared';
 import { api } from '../api.js';
+import { Badge, Modal } from './ui/index.js';
+import { navigate } from '../router.js';
 
 interface CommandPaletteProps {
-  isOpen: boolean;
+  open: boolean;
   onClose: () => void;
-  onSelectIssue: (issue: any) => void;
-  onSelectChannel: (channelId: string) => void;
-  onSelectDoc: (docId: string) => void;
-  onSwitchTenant: (tenantId: string) => void;
+  projects: any[];
+  currentRole: string;
+  onOpenAssignTask: () => void;
   onOpenCreateIssue: () => void;
-  onOpenSecurity: () => void;
+  onOpenCreateDocument: () => void;
+}
+
+interface PaletteEntry {
+  id: string;
+  category: string;
+  title: string;
+  subtitle?: string;
+  icon: React.ReactNode;
+  action: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
-  isOpen,
+  open,
   onClose,
-  onSelectIssue,
-  onSelectChannel,
-  onSelectDoc,
-  onSwitchTenant,
+  projects,
+  currentRole,
+  onOpenAssignTask,
   onOpenCreateIssue,
-  onOpenSecurity,
+  onOpenCreateDocument,
 }) => {
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<{ issues: any[]; messages: any[]; documents: any[] }>({
-    issues: [],
-    messages: [],
-    documents: [],
-  });
-  const [loading, setLoading] = useState(false);
+  const [results, setResults] = useState<{
+    projects: any[];
+    issues: any[];
+    channels: any[];
+    messages: any[];
+    documents: any[];
+    people: any[];
+  }>({ projects: [], issues: [], channels: [], messages: [], documents: [], people: [] });
+  const [searching, setSearching] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const latestReqRef = useRef(0);
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        if (isOpen) onClose();
-        else setQuery('');
-      }
-      if (e.key === 'Escape' && isOpen) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen]);
+    if (!open) return;
+    setQuery('');
+    setResults({ projects: [], issues: [], channels: [], messages: [], documents: [], people: [] });
+    setActiveIndex(0);
+  }, [open]);
 
   useEffect(() => {
-    if (!query.trim() || query.length < 2) {
-      setResults({ issues: [], messages: [], documents: [] });
+    if (!open) return;
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setResults({ projects: [], issues: [], channels: [], messages: [], documents: [], people: [] });
+      setSearching(false);
       return;
     }
 
-    const timer = setTimeout(async () => {
-      setLoading(true);
-      try {
-        const data = await api.search.query(query);
-        setResults(data);
-      } catch (err) {
-        console.error('Search error:', err);
-      } finally {
-        setLoading(false);
+    const reqId = ++latestReqRef.current;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      api.search
+        .query(trimmed)
+        .then((res) => {
+          if (reqId === latestReqRef.current) setResults(res);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (reqId === latestReqRef.current) setSearching(false);
+        });
+    }, 180);
+
+    return () => window.clearTimeout(timer);
+  }, [open, query]);
+
+  const entries: PaletteEntry[] = useMemo(() => {
+    const go = (to: string) => {
+      navigate(to);
+      onClose();
+    };
+
+    if (query.trim().length < 2) {
+      const quick: PaletteEntry[] = [
+        { id: 'nav-home', category: 'Navigation', title: 'Home Dashboard', icon: <Home className="w-4 h-4 text-[#4F7CFF]" />, action: () => go('/app') },
+        { id: 'nav-my-tasks', category: 'Navigation', title: 'My Tasks', icon: <CheckSquare className="w-4 h-4 text-[#22C6D8]" />, action: () => go('/app/my-tasks') },
+        { id: 'nav-assigned', category: 'Navigation', title: 'Assigned By Me', icon: <Send className="w-4 h-4 text-[#4F7CFF]" />, action: () => go('/app/assigned-by-me') },
+        { id: 'nav-projects', category: 'Navigation', title: 'Projects Directory', icon: <FolderKanban className="w-4 h-4 text-[#9270F8]" />, action: () => go('/app/projects') },
+        { id: 'nav-chat', category: 'Navigation', title: 'Channels & Direct Messages', icon: <MessageSquare className="w-4 h-4 text-[#17A879]" />, action: () => go('/app/chat') },
+        { id: 'nav-meetings', category: 'Navigation', title: 'Meetings & Video Huddles', icon: <Video className="w-4 h-4 text-[#17A879]" />, action: () => go('/app/meetings') },
+        { id: 'nav-docs', category: 'Navigation', title: 'Knowledge Docs', icon: <BookOpen className="w-4 h-4 text-[#22C6D8]" />, action: () => go('/app/docs') },
+        { id: 'nav-analytics', category: 'Navigation', title: 'Analytics & Insights', icon: <BarChart3 className="w-4 h-4 text-[#9270F8]" />, action: () => go('/app/analytics') },
+        { id: 'nav-notifications', category: 'Navigation', title: 'Notifications Inbox', icon: <Bell className="w-4 h-4 text-[#D88A17]" />, action: () => go('/app/notifications') },
+        { id: 'nav-security', category: 'Navigation', title: 'Personal Security & MFA', icon: <Shield className="w-4 h-4 text-[#D88A17]" />, action: () => go('/app/settings/security') },
+      ];
+
+      if (can(currentRole, Permissions.ISSUE_ASSIGN)) {
+        quick.unshift({
+          id: 'act-assign',
+          category: 'Quick Action',
+          title: 'Assign Task to Teammate',
+          subtitle: 'Delegate tracked work with deadline and notification',
+          icon: <Send className="w-4 h-4 text-[#4F7CFF]" />,
+          action: () => {
+            onClose();
+            onOpenAssignTask();
+          },
+        });
       }
-    }, 200);
+      if (can(currentRole, Permissions.ISSUE_CREATE)) {
+        quick.splice(1, 0, {
+          id: 'act-issue',
+          category: 'Quick Action',
+          title: 'Create New Issue',
+          icon: <Plus className="w-4 h-4 text-[#22C6D8]" />,
+          action: () => {
+            onClose();
+            onOpenCreateIssue();
+          },
+        });
+      }
+      if (can(currentRole, Permissions.DOC_CREATE)) {
+        quick.splice(2, 0, {
+          id: 'act-doc',
+          category: 'Quick Action',
+          title: 'Create Knowledge Document',
+          icon: <BookOpen className="w-4 h-4 text-[#9270F8]" />,
+          action: () => {
+            onClose();
+            onOpenCreateDocument();
+          },
+        });
+      }
+      return quick;
+    }
 
-    return () => clearTimeout(timer);
-  }, [query]);
+    const list: PaletteEntry[] = [];
+    for (const p of results.projects) {
+      list.push({
+        id: `p-${p.id}`,
+        category: 'Projects',
+        title: `${p.key} — ${p.name}`,
+        subtitle: p.description,
+        icon: <FolderKanban className="w-4 h-4 text-[#9270F8]" />,
+        action: () => go(`/app/projects/${p.id}/overview`),
+      });
+    }
+    for (const i of results.issues) {
+      list.push({
+        id: `i-${i.id}`,
+        category: 'Issues & Tasks',
+        title: `${i.issue_key} — ${i.title}`,
+        subtitle: `${i.project_name} • ${i.status} • ${i.priority}`,
+        icon: <CheckSquare className="w-4 h-4 text-[#4F7CFF]" />,
+        action: () => go(`/app/projects/${i.project_id}/issues/${i.issue_key}`),
+      });
+    }
+    for (const c of results.channels) {
+      list.push({
+        id: `c-${c.id}`,
+        category: 'Channels',
+        title: `#${c.name}`,
+        subtitle: c.topic,
+        icon: <Hash className="w-4 h-4 text-[#17A879]" />,
+        action: () => go(`/app/chat/${c.id}`),
+      });
+    }
+    for (const m of results.messages) {
+      list.push({
+        id: `m-${m.id}`,
+        category: 'Messages',
+        title: m.content,
+        subtitle: `#${m.channel_name} • ${m.sender_name?.split(' (')[0]}`,
+        icon: <MessageSquare className="w-4 h-4 text-[#22C6D8]" />,
+        action: () => go(`/app/chat/${m.channel_id}`),
+      });
+    }
+    for (const d of results.documents) {
+      list.push({
+        id: `d-${d.id}`,
+        category: 'Documents',
+        title: `${d.icon || '📄'} ${d.title}`,
+        subtitle: `${d.space_name} • ${d.status}`,
+        icon: <BookOpen className="w-4 h-4 text-[#22C6D8]" />,
+        action: () => go(`/app/docs/${d.id}`),
+      });
+    }
+    for (const u of results.people) {
+      list.push({
+        id: `u-${u.id}`,
+        category: 'People',
+        title: u.full_name?.split(' (')[0] || u.email,
+        subtitle: `${u.email} • ${u.role}`,
+        icon: <Users className="w-4 h-4 text-[#D88A17]" />,
+        action: () => go('/app/chat'),
+      });
+    }
+    return list;
+  }, [query, results, currentRole, projects, onClose, onOpenAssignTask, onOpenCreateIssue, onOpenCreateDocument]);
 
-  if (!isOpen) return null;
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => Math.min(Math.max(0, entries.length - 1), i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Enter' && entries[activeIndex]) {
+      e.preventDefault();
+      entries[activeIndex].action();
+    }
+  };
 
   return (
-    <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-start justify-center pt-20 p-4">
-      <div className="w-full max-w-xl rounded-2xl bg-[#131B2E] border border-white/10 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-        {/* Search Input Bar */}
-        <div className="p-3.5 border-b border-white/10 flex items-center gap-3">
-          <Search className="w-4 h-4 text-indigo-400 shrink-0" />
+    <Modal open={open} onClose={onClose} title="Workspace Command Search" size="lg">
+      <div className="space-y-3" onKeyDown={handleKeyDown}>
+        <div className="relative flex items-center">
+          <Search className="w-4 h-4 absolute left-3 text-[var(--text-muted)]" />
           <input
             type="text"
             autoFocus
-            placeholder="Type a command or search issues, messages, documents..."
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="flex-1 bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none"
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setActiveIndex(0);
+            }}
+            placeholder="Search issues, projects, channels, messages, docs, people, or commands…"
+            className="anix-input pl-10"
           />
-          <kbd className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-mono text-slate-400">ESC</kbd>
-        </div>
-
-        {/* Results Stream */}
-        <div className="max-h-96 overflow-y-auto p-2 space-y-4">
-          {/* Quick Actions */}
-          {!query && (
-            <div className="space-y-1">
-              <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Quick Actions
-              </div>
-              <button
-                onClick={() => {
-                  onOpenCreateIssue();
-                  onClose();
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-              >
-                <Plus className="w-4 h-4 text-indigo-400" />
-                <span>Create New Agile Issue</span>
-              </button>
-              <button
-                onClick={() => {
-                  onOpenSecurity();
-                  onClose();
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-              >
-                <Shield className="w-4 h-4 text-emerald-400" />
-                <span>Run Adversarial Cross-Tenant Security Scan</span>
-              </button>
-              <button
-                onClick={() => {
-                  onSwitchTenant('11111111-1111-1111-1111-111111111111');
-                  onClose();
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-              >
-                <Building2 className="w-4 h-4 text-indigo-400" />
-                <span>Switch to Acme Corporation</span>
-              </button>
-              <button
-                onClick={() => {
-                  onSwitchTenant('22222222-2222-2222-2222-222222222222');
-                  onClose();
-                }}
-                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-              >
-                <Building2 className="w-4 h-4 text-amber-400" />
-                <span>Switch to Stark Industries</span>
-              </button>
-            </div>
-          )}
-
-          {/* Issues */}
-          {results.issues?.length > 0 && (
-            <div className="space-y-1">
-              <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Agile Issues ({results.issues.length})
-              </div>
-              {results.issues.map((i) => (
-                <button
-                  key={i.id}
-                  onClick={() => {
-                    onSelectIssue(i);
-                    onClose();
-                  }}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-                >
-                  <div className="flex items-center gap-2 truncate">
-                    <span className="font-mono text-indigo-400 font-bold">{i.issue_key}</span>
-                    <span className="truncate">{i.title}</span>
-                  </div>
-                  <span className="text-[10px] uppercase font-bold text-slate-500">{i.status}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Messages */}
-          {results.messages?.length > 0 && (
-            <div className="space-y-1">
-              <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Lark Chat Messages ({results.messages.length})
-              </div>
-              {results.messages.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => {
-                    onSelectChannel(m.channel_id);
-                    onClose();
-                  }}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-                >
-                  <div className="flex items-center gap-2 truncate">
-                    <MessageSquare className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    <span className="text-slate-400">#{m.channel_name}:</span>
-                    <span className="truncate">{m.content}</span>
-                  </div>
-                  <span className="text-[10px] text-slate-500">{m.sender_name}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Documents */}
-          {results.documents?.length > 0 && (
-            <div className="space-y-1">
-              <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                Knowledge Documents ({results.documents.length})
-              </div>
-              {results.documents.map((d) => (
-                <button
-                  key={d.id}
-                  onClick={() => {
-                    onSelectDoc(d.id);
-                    onClose();
-                  }}
-                  className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs text-slate-300 hover:bg-white/[0.06] transition text-left"
-                >
-                  <div className="flex items-center gap-2 truncate">
-                    <span>{d.icon || '📄'}</span>
-                    <span className="truncate">{d.title}</span>
-                  </div>
-                  <span className="text-[10px] text-slate-500">{d.space_name}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {query && !loading && results.issues.length === 0 && results.messages.length === 0 && results.documents.length === 0 && (
-            <div className="p-6 text-center text-xs text-slate-500">
-              No results found matching &quot;{query}&quot;.
-            </div>
+          {searching && (
+            <span className="absolute right-3 text-[11px] text-[var(--text-muted)]">Searching…</span>
           )}
         </div>
 
-        {/* ANIX Omni-Search Footer */}
-        <div className="px-4 py-2.5 border-t border-white/10 bg-white/[0.02] flex items-center justify-between text-[10px] text-slate-500 font-mono">
-          <div className="flex items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse" />
-            <span className="font-anix font-bold text-slate-300 tracking-wider">ANIX OMNI-SEARCH</span>
-          </div>
-          <div className="flex items-center gap-3">
-            <span>Navigate: ↑↓</span>
-            <span>Open: ↵</span>
-            <span>Dismiss: ESC</span>
-          </div>
+        <div className="max-h-80 overflow-y-auto space-y-1">
+          {entries.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              {query.trim().length >= 2 ? `No workspace results found for "${query}".` : 'Start typing to search…'}
+            </div>
+          ) : (
+            entries.map((item, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={item.action}
+                onMouseEnter={() => setActiveIndex(idx)}
+                className={`w-full text-left px-3 py-2.5 rounded-xl flex items-center justify-between gap-3 transition-colors ${
+                  idx === activeIndex ? 'bg-[#4F7CFF]/15 border border-[#4F7CFF]/40' : 'hover:bg-[var(--surface-hover)] border border-transparent'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="shrink-0">{item.icon}</div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-primary)] truncate">{item.title}</div>
+                    {item.subtitle && <div className="text-[11px] text-[var(--text-muted)] truncate">{item.subtitle}</div>}
+                  </div>
+                </div>
+                <Badge tone="neutral">{item.category}</Badge>
+              </button>
+            ))
+          )}
         </div>
       </div>
-    </div>
+    </Modal>
   );
 };

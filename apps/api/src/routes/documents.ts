@@ -14,7 +14,7 @@ export const documentsRouter = Router();
 documentsRouter.use(requireAuth);
 
 /**
- * GET /api/v1/spaces
+ * GET /api/v1/documents/spaces
  */
 documentsRouter.get('/spaces', requirePermission(Permissions.DOC_READ), (req: AuthenticatedRequest, res: Response) => {
   const spaces = rawDb.prepare(`
@@ -29,7 +29,7 @@ documentsRouter.get('/spaces', requirePermission(Permissions.DOC_READ), (req: Au
 });
 
 /**
- * POST /api/v1/spaces
+ * POST /api/v1/documents/spaces
  */
 documentsRouter.post('/spaces', requirePermission(Permissions.DOC_CREATE), (req: AuthenticatedRequest, res: Response) => {
   const parse = CreateSpaceSchema.safeParse(req.body);
@@ -74,22 +74,22 @@ documentsRouter.get('/', requirePermission(Permissions.DOC_READ), (req: Authenti
   const { spaceId } = req.query;
 
   let query = `
-    SELECT d.id, d.tenant_id, d.space_id, d.title, d.icon, d.status, d.version_number,
+    SELECT d.id, d.tenant_id, d.space_id, d.parent_id, d.title, d.icon, d.status, d.version_number,
            d.is_private, d.linked_project_id, d.linked_issue_id, d.created_by_id, d.created_at, d.updated_at,
-           u.full_name as author_name, s.name as space_name
+           u.full_name as author_name, s.name as space_name,
+           EXISTS(SELECT 1 FROM document_favorites df WHERE df.document_id = d.id AND df.user_id = ?) as is_favorite
     FROM documents d
     JOIN spaces s ON s.id = d.space_id
     JOIN users u ON u.id = d.created_by_id
     WHERE d.tenant_id = ?
   `;
-  const params: any[] = [req.tenantId!];
+  const params: any[] = [req.user!.id, req.tenantId!];
 
   if (spaceId) {
     query += ' AND d.space_id = ?';
     params.push(spaceId);
   }
 
-  // Filter private docs unless creator or admin/owner
   if (req.role !== 'Owner' && req.role !== 'Admin') {
     query += ' AND (d.is_private = 0 OR d.created_by_id = ?)';
     params.push(req.user!.id);
@@ -97,7 +97,11 @@ documentsRouter.get('/', requirePermission(Permissions.DOC_READ), (req: Authenti
 
   query += ' ORDER BY d.updated_at DESC';
 
-  const docs = rawDb.prepare(query).all(...params);
+  const docs = rawDb.prepare(query).all(...params).map((d: any) => ({
+    ...d,
+    isFavorite: Boolean(d.is_favorite),
+    versionNumber: d.version_number,
+  }));
   return res.json(docs);
 });
 
@@ -108,14 +112,15 @@ documentsRouter.get('/:id', requirePermission(Permissions.DOC_READ), (req: Authe
   const doc = rawDb.prepare(`
     SELECT d.*, u.full_name as author_name, s.name as space_name,
            p.key as linked_project_key, p.name as linked_project_name,
-           i.issue_key as linked_issue_key, i.title as linked_issue_title
+           i.issue_key as linked_issue_key, i.title as linked_issue_title,
+           EXISTS(SELECT 1 FROM document_favorites df WHERE df.document_id = d.id AND df.user_id = ?) as is_favorite
     FROM documents d
     JOIN spaces s ON s.id = d.space_id
     JOIN users u ON u.id = d.created_by_id
     LEFT JOIN projects p ON p.id = d.linked_project_id
     LEFT JOIN issues i ON i.id = d.linked_issue_id
     WHERE d.id = ? AND d.tenant_id = ?
-  `).get(req.params.id, req.tenantId!) as any;
+  `).get(req.user!.id, req.params.id, req.tenantId!) as any;
 
   if (!doc) {
     return res.status(404).json({ error: 'Document not found' });
@@ -125,9 +130,26 @@ documentsRouter.get('/:id', requirePermission(Permissions.DOC_READ), (req: Authe
     return res.status(403).json({ error: 'Forbidden', message: 'This document is private.' });
   }
 
+  const backlinks = rawDb.prepare(`
+    SELECT id, title, icon, space_id
+    FROM documents
+    WHERE tenant_id = ? AND id != ?
+      AND (blocks LIKE ? OR blocks LIKE ? OR (linked_issue_id IS NOT NULL AND linked_issue_id = ?))
+    LIMIT 10
+  `).all(req.tenantId!, doc.id, `%${doc.title}%`, `%${doc.id}%`, doc.linked_issue_id || '__none__');
+
+  const relatedIssues = doc.linked_project_id
+    ? rawDb.prepare('SELECT id, issue_key, title, status, priority, project_id FROM issues WHERE tenant_id = ? AND project_id = ? ORDER BY updated_at DESC LIMIT 5')
+        .all(req.tenantId!, doc.linked_project_id)
+    : [];
+
   return res.json({
     ...doc,
+    isFavorite: Boolean(doc.is_favorite),
+    versionNumber: doc.version_number,
     blocks: JSON.parse(doc.blocks || '[]'),
+    backlinks,
+    relatedIssues,
   });
 });
 
@@ -140,9 +162,8 @@ documentsRouter.post('/', requirePermission(Permissions.DOC_CREATE), (req: Authe
     return res.status(400).json({ error: 'Validation Error', details: parse.error.format() });
   }
 
-  const { spaceId, title, icon, isPrivate, linkedProjectId, linkedIssueId } = parse.data;
+  const { spaceId, parentId, title, icon, isPrivate, linkedProjectId, linkedIssueId } = parse.data;
 
-  // Verify space belongs to tenant
   const space = rawDb.prepare('SELECT id FROM spaces WHERE id = ? AND tenant_id = ?').get(spaceId, req.tenantId!);
   if (!space) {
     return res.status(404).json({ error: 'Space not found' });
@@ -152,18 +173,19 @@ documentsRouter.post('/', requirePermission(Permissions.DOC_CREATE), (req: Authe
   const now = new Date().toISOString();
   const initialBlocks = JSON.stringify([
     { id: 'b1', type: 'h1', content: title },
-    { id: 'b2', type: 'paragraph', content: 'Start typing or use the block tools to collaborate...' },
+    { id: 'b2', type: 'paragraph', content: 'Start typing or press "/" to insert a block…' },
   ]);
 
   rawDb.prepare(`
     INSERT INTO documents (
-      id, tenant_id, space_id, title, icon, status, blocks, version_number,
+      id, tenant_id, space_id, parent_id, title, icon, status, blocks, version_number,
       is_private, linked_project_id, linked_issue_id, created_by_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'draft', ?, 1, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?, ?, ?, ?, ?, ?)
   `).run(
     docId,
     req.tenantId!,
     spaceId,
+    parentId || null,
     title,
     icon || '📄',
     initialBlocks,
@@ -175,7 +197,6 @@ documentsRouter.post('/', requirePermission(Permissions.DOC_CREATE), (req: Authe
     now
   );
 
-  // Snapshot version 1
   rawDb.prepare(`
     INSERT INTO document_versions (id, document_id, version_number, title, blocks, author_id, created_at)
     VALUES (?, ?, 1, ?, ?, ?, ?)
@@ -197,15 +218,40 @@ documentsRouter.post('/', requirePermission(Permissions.DOC_CREATE), (req: Authe
     id: docId,
     tenantId: req.tenantId,
     spaceId,
+    parentId: parentId || null,
     title,
     icon: icon || '📄',
     status: 'draft',
     blocks: JSON.parse(initialBlocks),
     versionNumber: 1,
     isPrivate: Boolean(isPrivate),
+    isFavorite: false,
     createdAt: now,
     updatedAt: now,
   });
+});
+
+/**
+ * PATCH /api/v1/documents/:id/favorite
+ */
+documentsRouter.patch('/:id/favorite', requirePermission(Permissions.DOC_READ), (req: AuthenticatedRequest, res: Response) => {
+  const doc = rawDb.prepare('SELECT id FROM documents WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!);
+  if (!doc) return res.status(404).json({ error: 'Document not found' });
+
+  const existing = rawDb.prepare('SELECT id FROM document_favorites WHERE user_id = ? AND document_id = ?')
+    .get(req.user!.id, req.params.id) as { id: string } | undefined;
+
+  if (existing) {
+    rawDb.prepare('DELETE FROM document_favorites WHERE id = ?').run(existing.id);
+    return res.json({ isFavorite: false });
+  }
+
+  rawDb.prepare(`
+    INSERT INTO document_favorites (id, tenant_id, user_id, document_id, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(crypto.randomUUID(), req.tenantId!, req.user!.id, req.params.id, new Date().toISOString());
+
+  return res.json({ isFavorite: true });
 });
 
 /**
@@ -232,17 +278,20 @@ documentsRouter.patch('/:id', requirePermission(Permissions.DOC_UPDATE), (req: A
 
   const title = updates.title !== undefined ? updates.title : doc.title;
   const icon = updates.icon !== undefined ? updates.icon : doc.icon;
+  const parentId = updates.parentId !== undefined ? updates.parentId : doc.parent_id;
   const status = updates.status !== undefined ? updates.status : doc.status;
   const blocksJson = updates.blocks !== undefined ? JSON.stringify(updates.blocks) : doc.blocks;
   const isPrivate = updates.isPrivate !== undefined ? (updates.isPrivate ? 1 : 0) : doc.is_private;
+  const linkedProjectId = updates.linkedProjectId !== undefined ? updates.linkedProjectId : doc.linked_project_id;
+  const linkedIssueId = updates.linkedIssueId !== undefined ? updates.linkedIssueId : doc.linked_issue_id;
 
   rawDb.prepare(`
     UPDATE documents
-    SET title = ?, icon = ?, status = ?, blocks = ?, is_private = ?, version_number = ?, updated_at = ?
+    SET title = ?, icon = ?, parent_id = ?, status = ?, blocks = ?, is_private = ?,
+        linked_project_id = ?, linked_issue_id = ?, version_number = ?, updated_at = ?
     WHERE id = ? AND tenant_id = ?
-  `).run(title, icon, status, blocksJson, isPrivate, newVersion, now, req.params.id, req.tenantId!);
+  `).run(title, icon, parentId, status, blocksJson, isPrivate, linkedProjectId, linkedIssueId, newVersion, now, req.params.id, req.tenantId!);
 
-  // Save historical snapshot
   rawDb.prepare(`
     INSERT INTO document_versions (id, document_id, version_number, title, blocks, author_id, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -262,6 +311,8 @@ documentsRouter.patch('/:id', requirePermission(Permissions.DOC_UPDATE), (req: A
 
   return res.json({
     id: req.params.id,
+    spaceId: doc.space_id,
+    parentId,
     title,
     icon,
     status,
@@ -273,12 +324,36 @@ documentsRouter.patch('/:id', requirePermission(Permissions.DOC_UPDATE), (req: A
 });
 
 /**
+ * DELETE /api/v1/documents/:id
+ */
+documentsRouter.delete('/:id', requirePermission(Permissions.DOC_DELETE), (req: AuthenticatedRequest, res: Response) => {
+  const doc = rawDb.prepare('SELECT id, title FROM documents WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
+  if (!doc) return res.status(404).json({ error: 'Document not found' });
+
+  rawDb.prepare('DELETE FROM documents WHERE id = ? AND tenant_id = ?').run(req.params.id, req.tenantId!);
+  db.logAuditEvent({
+    tenantId: req.tenantId!,
+    actorId: req.user!.id,
+    actorEmail: req.user!.email,
+    action: 'document:deleted',
+    resourceType: 'document',
+    resourceId: req.params.id,
+    details: { title: doc.title },
+  });
+
+  return res.json({ deleted: true });
+});
+
+/**
  * GET /api/v1/documents/:id/versions
  */
 documentsRouter.get('/:id/versions', requirePermission(Permissions.DOC_READ), (req: AuthenticatedRequest, res: Response) => {
-  const doc = rawDb.prepare('SELECT id FROM documents WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!);
+  const doc = rawDb.prepare('SELECT id, is_private, created_by_id FROM documents WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
   if (!doc) {
     return res.status(404).json({ error: 'Document not found' });
+  }
+  if (doc.is_private && doc.created_by_id !== req.user!.id && req.role !== 'Owner' && req.role !== 'Admin') {
+    return res.status(403).json({ error: 'Forbidden' });
   }
 
   const versions = rawDb.prepare(`
@@ -290,12 +365,16 @@ documentsRouter.get('/:id/versions', requirePermission(Permissions.DOC_READ), (r
     ORDER BY dv.version_number DESC
   `).all(req.params.id);
 
-  return res.json(versions);
+  return res.json(versions.map((v: any) => ({
+    ...v,
+    versionNumber: v.version_number,
+    createdAt: v.created_at,
+    authorName: v.author_name,
+  })));
 });
 
 /**
  * POST /api/v1/documents/:id/versions/:versionNumber/restore
- * Restores historical version snapshot!
  */
 documentsRouter.post('/:id/versions/:versionNumber/restore', requirePermission(Permissions.DOC_RESTORE), (req: AuthenticatedRequest, res: Response) => {
   const doc = rawDb.prepare('SELECT * FROM documents WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
@@ -314,14 +393,12 @@ documentsRouter.post('/:id/versions/:versionNumber/restore', requirePermission(P
   const newVersion = doc.version_number + 1;
   const now = new Date().toISOString();
 
-  // Restore content
   rawDb.prepare(`
     UPDATE documents
     SET title = ?, blocks = ?, version_number = ?, updated_at = ?
     WHERE id = ? AND tenant_id = ?
   `).run(historical.title, historical.blocks, newVersion, now, req.params.id, req.tenantId!);
 
-  // Record restoration as new snapshot
   rawDb.prepare(`
     INSERT INTO document_versions (id, document_id, version_number, title, blocks, author_id, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)

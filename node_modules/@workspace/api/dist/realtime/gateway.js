@@ -1,7 +1,17 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { parse as parseUrl } from 'node:url';
-import { rawDb } from '../db/index.js';
+import { db, rawDb } from '../db/index.js';
 const clients = new Set();
+function buildEnvelope(type, tenantId, data, seq, extra) {
+    return JSON.stringify({
+        type,
+        tenantId,
+        seq: seq ?? 0,
+        serverTime: new Date().toISOString(),
+        data,
+        ...extra,
+    });
+}
 export function setupRealtimeGateway(server) {
     const wss = new WebSocketServer({ server, path: '/ws' });
     wss.on('connection', (ws, req) => {
@@ -9,47 +19,70 @@ export function setupRealtimeGateway(server) {
         authClient.isAlive = true;
         authClient.channels = new Set();
         authClient.meetings = new Set();
-        // Parse token from query parameter: /ws?token=<session_token>
         const parsed = parseUrl(req.url || '', true);
         const token = parsed.query?.token || '';
+        const lastSeqParam = Number(parsed.query?.lastSeq || 0);
         if (!token) {
             ws.close(4001, 'Unauthorized: No session token');
             return;
         }
-        // Verify session
         const session = rawDb.prepare(`
-      SELECT s.id as session_id, s.tenant_id, s.user_id, s.expires_at, u.full_name
+      SELECT s.id as session_id, s.tenant_id, s.user_id, s.expires_at,
+             u.full_name, u.is_active as user_active,
+             m.role, m.is_active as member_active
       FROM sessions s
       JOIN users u ON u.id = s.user_id
+      JOIN memberships m ON m.tenant_id = s.tenant_id AND m.user_id = u.id
       WHERE s.token = ?
     `).get(token);
-        if (!session || new Date() > new Date(session.expires_at)) {
+        if (!session || !session.user_active || !session.member_active || new Date() > new Date(session.expires_at)) {
             ws.close(4001, 'Unauthorized: Invalid or expired session');
             return;
         }
         authClient.sessionId = session.session_id;
         authClient.userId = session.user_id;
         authClient.tenantId = session.tenant_id;
+        authClient.role = session.role;
         clients.add(authClient);
-        // Send connection established confirmation
+        const latestRow = rawDb
+            .prepare('SELECT COALESCE(MAX(seq), 0) as latest_seq FROM realtime_events WHERE tenant_id = ?')
+            .get(session.tenant_id);
         authClient.send(JSON.stringify({
             type: 'connection:ready',
             userId: session.user_id,
             tenantId: session.tenant_id,
+            latestSeq: latestRow.latest_seq,
             serverTime: new Date().toISOString(),
         }));
-        // Broadcast user presence online
+        if (Number.isFinite(lastSeqParam) && lastSeqParam > 0 && lastSeqParam < latestRow.latest_seq) {
+            replayMissedEvents(authClient, lastSeqParam);
+        }
         broadcastTenantEvent(session.tenant_id, 'presence:update', {
             userId: session.user_id,
             status: 'online',
-        });
+        }, false);
         authClient.on('message', (rawMessage) => {
             try {
                 const payload = JSON.parse(rawMessage);
                 switch (payload.type) {
+                    case 'resume':
+                        if (typeof payload.lastSeq === 'number' && payload.lastSeq >= 0) {
+                            replayMissedEvents(authClient, payload.lastSeq);
+                        }
+                        break;
                     case 'channel:join':
                         if (payload.channelId) {
-                            authClient.channels.add(payload.channelId);
+                            const ch = rawDb.prepare('SELECT id, is_private FROM channels WHERE id = ? AND tenant_id = ?')
+                                .get(payload.channelId, authClient.tenantId);
+                            if (!ch)
+                                break;
+                            if (ch.is_private && authClient.role !== 'Owner' && authClient.role !== 'Admin') {
+                                const isMember = rawDb.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?')
+                                    .get(ch.id, authClient.userId);
+                                if (!isMember)
+                                    break;
+                            }
+                            authClient.channels.add(ch.id);
                         }
                         break;
                     case 'channel:leave':
@@ -58,19 +91,37 @@ export function setupRealtimeGateway(server) {
                         }
                         break;
                     case 'typing:start':
-                        if (payload.channelId) {
-                            broadcastToChannel(payload.channelId, 'typing:update', { channelId: payload.channelId, userId: authClient.userId, userName: payload.userName || 'Someone', isTyping: true }, authClient);
+                        if (payload.channelId && authClient.channels.has(payload.channelId)) {
+                            broadcastToChannel(payload.channelId, 'typing:update', { channelId: payload.channelId, userId: authClient.userId, userName: payload.userName || 'Someone', isTyping: true }, authClient, false);
                         }
                         break;
                     case 'typing:stop':
-                        if (payload.channelId) {
-                            broadcastToChannel(payload.channelId, 'typing:update', { channelId: payload.channelId, userId: authClient.userId, userName: payload.userName || 'Someone', isTyping: false }, authClient);
+                        if (payload.channelId && authClient.channels.has(payload.channelId)) {
+                            broadcastToChannel(payload.channelId, 'typing:update', { channelId: payload.channelId, userId: authClient.userId, userName: payload.userName || 'Someone', isTyping: false }, authClient, false);
                         }
                         break;
-                    // Interactive Video Meeting Session Signaling
                     case 'meeting:join':
                         if (payload.meetingId) {
-                            authClient.meetings.add(payload.meetingId);
+                            const participant = rawDb.prepare(`
+                SELECT mp.user_id, mp.role, mp.joined_at, mp.transcription_consent, u.full_name, u.avatar_url
+                FROM meeting_participants mp
+                JOIN meetings m ON m.id = mp.meeting_id
+                JOIN users u ON u.id = mp.user_id
+                WHERE mp.meeting_id = ? AND mp.user_id = ? AND mp.left_at IS NULL
+                  AND m.tenant_id = ? AND m.status != 'ended'
+              `).get(payload.meetingId, authClient.userId, authClient.tenantId);
+                            if (participant && !authClient.meetings.has(payload.meetingId)) {
+                                authClient.meetings.add(payload.meetingId);
+                                broadcastToMeeting(payload.meetingId, 'meeting:participant_joined', {
+                                    meetingId: payload.meetingId,
+                                    userId: participant.user_id,
+                                    userName: participant.full_name,
+                                    userAvatar: participant.avatar_url,
+                                    role: participant.role,
+                                    joinedAt: participant.joined_at,
+                                    transcriptionConsent: Boolean(participant.transcription_consent),
+                                }, authClient);
+                            }
                         }
                         break;
                     case 'meeting:leave':
@@ -79,32 +130,47 @@ export function setupRealtimeGateway(server) {
                         }
                         break;
                     case 'meeting:chat':
-                        if (payload.meetingId) {
+                        if (payload.meetingId && authClient.meetings.has(payload.meetingId)) {
                             broadcastToMeeting(payload.meetingId, 'meeting:chat_message', {
                                 ...payload.data,
                                 senderId: authClient.userId,
                                 timestamp: new Date().toISOString(),
-                            });
+                            }, authClient);
                         }
                         break;
                     case 'meeting:reaction':
-                        if (payload.meetingId) {
+                        if (payload.meetingId && authClient.meetings.has(payload.meetingId)) {
                             broadcastToMeeting(payload.meetingId, 'meeting:floating_reaction', {
                                 emoji: payload.emoji,
                                 senderId: authClient.userId,
-                            });
+                            }, authClient);
                         }
                         break;
                     case 'meeting:whiteboard':
-                        if (payload.meetingId) {
+                        if (payload.meetingId && authClient.meetings.has(payload.meetingId)) {
                             broadcastToMeeting(payload.meetingId, 'meeting:whiteboard_stroke', payload.data, authClient);
                         }
                         break;
                     case 'meeting:signal':
-                        // P2P WebRTC signaling forwarding
-                        if (payload.meetingId && payload.targetUserId) {
+                        if (payload.meetingId && payload.targetUserId && authClient.meetings.has(payload.meetingId)) {
+                            const sourceParticipant = rawDb.prepare(`
+                SELECT 1 FROM meeting_participants mp
+                JOIN meetings m ON m.id = mp.meeting_id
+                WHERE mp.meeting_id = ? AND mp.user_id = ? AND mp.left_at IS NULL
+                  AND m.tenant_id = ? AND m.status != 'ended'
+              `).get(payload.meetingId, authClient.userId, authClient.tenantId);
+                            if (!sourceParticipant)
+                                break;
+                            const targetParticipant = rawDb.prepare(`
+                SELECT 1 FROM meeting_participants mp
+                JOIN meetings m ON m.id = mp.meeting_id
+                WHERE mp.meeting_id = ? AND mp.user_id = ? AND mp.left_at IS NULL
+                  AND m.tenant_id = ? AND m.status != 'ended'
+              `).get(payload.meetingId, payload.targetUserId, authClient.tenantId);
+                            if (!targetParticipant)
+                                break;
                             for (const client of clients) {
-                                if (client.userId === payload.targetUserId && client.meetings.has(payload.meetingId)) {
+                                if (client.userId === payload.targetUserId && client.tenantId === authClient.tenantId && client.meetings.has(payload.meetingId)) {
                                     client.send(JSON.stringify({
                                         type: 'meeting:signal',
                                         fromUserId: authClient.userId,
@@ -115,7 +181,7 @@ export function setupRealtimeGateway(server) {
                         }
                         break;
                     case 'ping':
-                        authClient.send(JSON.stringify({ type: 'pong' }));
+                        authClient.send(JSON.stringify({ type: 'pong', serverTime: new Date().toISOString() }));
                         break;
                 }
             }
@@ -128,13 +194,12 @@ export function setupRealtimeGateway(server) {
             broadcastTenantEvent(authClient.tenantId, 'presence:update', {
                 userId: authClient.userId,
                 status: 'offline',
-            });
+            }, false);
         });
         authClient.on('pong', () => {
             authClient.isAlive = true;
         });
     });
-    // Heartbeat interval to clean up dead sockets
     const interval = setInterval(() => {
         for (const client of clients) {
             if (!client.isAlive) {
@@ -151,20 +216,57 @@ export function setupRealtimeGateway(server) {
     });
     return wss;
 }
-/**
- * Broadcasts an event to all connected users in a channel.
- */
-export function broadcastToChannel(channelId, event, data, excludeClient) {
-    const message = JSON.stringify({ type: event, channelId, data });
+function replayMissedEvents(client, lastSeq) {
+    try {
+        const missed = db.getRealtimeEventsSince(client.tenantId, lastSeq, 100);
+        for (const ev of missed) {
+            if (ev.scope === 'user' && ev.target_id !== client.userId)
+                continue;
+            if (ev.scope === 'channel' && ev.target_id) {
+                const ch = rawDb.prepare('SELECT is_private FROM channels WHERE id = ? AND tenant_id = ?')
+                    .get(ev.target_id, client.tenantId);
+                if (!ch)
+                    continue;
+                if (ch.is_private && client.role !== 'Owner' && client.role !== 'Admin') {
+                    const isMember = rawDb.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?')
+                        .get(ev.target_id, client.userId);
+                    if (!isMember)
+                        continue;
+                }
+            }
+            if (ev.scope === 'meeting')
+                continue;
+            if (client.readyState === WebSocket.OPEN) {
+                client.send(JSON.stringify({
+                    type: ev.event_type,
+                    tenantId: ev.tenant_id,
+                    channelId: ev.scope === 'channel' ? ev.target_id : undefined,
+                    seq: ev.seq,
+                    eventId: ev.id,
+                    replayed: true,
+                    data: JSON.parse(ev.payload || '{}'),
+                }));
+            }
+        }
+    }
+    catch (err) {
+        console.error('Failed to replay missed realtime events:', err);
+    }
+}
+export function broadcastToChannel(channelId, event, data, excludeClient, persist = true) {
+    const ch = rawDb.prepare('SELECT tenant_id FROM channels WHERE id = ?').get(channelId);
+    const tenantId = ch?.tenant_id || data?.tenantId || '';
+    const seq = persist && tenantId ? db.appendRealtimeEvent(tenantId, 'channel', channelId, event, data) : 0;
+    const message = buildEnvelope(event, tenantId, data, seq, { channelId });
     for (const client of clients) {
-        if (client !== excludeClient && client.readyState === WebSocket.OPEN && client.channels.has(channelId)) {
+        if (client !== excludeClient &&
+            client.readyState === WebSocket.OPEN &&
+            client.channels.has(channelId) &&
+            (!tenantId || client.tenantId === tenantId)) {
             client.send(message);
         }
     }
 }
-/**
- * Broadcasts an event to all connected users in a video meeting session.
- */
 export function broadcastToMeeting(meetingId, event, data, excludeClient) {
     const message = JSON.stringify({ type: event, meetingId, data });
     for (const client of clients) {
@@ -173,23 +275,35 @@ export function broadcastToMeeting(meetingId, event, data, excludeClient) {
         }
     }
 }
-/**
- * Broadcasts an event across all clients belonging to a tenant.
- */
-export function broadcastTenantEvent(tenantId, event, data) {
-    const message = JSON.stringify({ type: event, tenantId, data });
+export function broadcastTenantEvent(tenantId, event, data, persist = true) {
+    const seq = persist ? db.appendRealtimeEvent(tenantId, 'tenant', null, event, data) : 0;
+    const message = buildEnvelope(event, tenantId, data, seq);
     for (const client of clients) {
         if (client.readyState === WebSocket.OPEN && client.tenantId === tenantId) {
             client.send(message);
         }
     }
 }
-/**
- * Immediately terminates all active WebSockets for a revoked session.
- */
+export function broadcastUserEvent(tenantId, userId, event, data, persist = true) {
+    const seq = persist ? db.appendRealtimeEvent(tenantId, 'user', userId, event, data) : 0;
+    const message = buildEnvelope(event, tenantId, data, seq, { targetUserId: userId });
+    for (const client of clients) {
+        if (client.readyState === WebSocket.OPEN && client.tenantId === tenantId && client.userId === userId) {
+            client.send(message);
+        }
+    }
+}
 export function revokeSessionSockets(sessionId) {
     for (const client of clients) {
         if (client.sessionId === sessionId) {
+            client.close(4002, 'Session Revoked');
+            clients.delete(client);
+        }
+    }
+}
+export function revokeUserSockets(userId, tenantId) {
+    for (const client of clients) {
+        if (client.userId === userId && (!tenantId || client.tenantId === tenantId)) {
             client.close(4002, 'Session Revoked');
             clients.delete(client);
         }

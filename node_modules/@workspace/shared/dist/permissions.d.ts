@@ -14,10 +14,13 @@ export declare const Permissions: {
     readonly ISSUE_CREATE: "issue:create";
     readonly ISSUE_UPDATE: "issue:update";
     readonly ISSUE_DELETE: "issue:delete";
+    readonly ISSUE_ASSIGN: "issue:assign";
     readonly ISSUE_TRANSITION: "issue:transition";
     readonly ISSUE_LINK: "issue:link";
     readonly SPRINT_MANAGE: "sprint:manage";
     readonly WORKFLOW_MANAGE: "workflow:manage";
+    readonly ANALYTICS_READ: "analytics:read";
+    readonly NOTIFICATION_READ: "notification:read";
     readonly CHANNEL_READ: "channel:read";
     readonly CHANNEL_CREATE: "channel:create";
     readonly CHANNEL_UPDATE: "channel:update";

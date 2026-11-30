@@ -10,33 +10,107 @@ const DATA_DIR = path.resolve(__dirname, '../../data');
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
 }
-const DB_PATH = path.join(DATA_DIR, 'workspace.db');
+const DB_PATH = process.env.SQLITE_DB_PATH || path.join(DATA_DIR, 'workspace.db');
 export const rawDb = new DatabaseSync(DB_PATH);
-// Initialize schema
+// Initialize schema safely without destroying existing user rows
 const schemaPath = path.join(__dirname, 'schema.sql');
 const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
 rawDb.exec(schemaSql);
-// Safe migrations for existing SQLite databases
+// Safe additive migrations for existing SQLite databases
+const safeAlter = (sql) => {
+    try {
+        rawDb.exec(sql);
+    }
+    catch { }
+};
+safeAlter('ALTER TABLE tenants ADD COLUMN plan TEXT NOT NULL DEFAULT "Enterprise"');
+safeAlter('ALTER TABLE tenants ADD COLUMN updated_at TEXT');
+safeAlter('ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+safeAlter('ALTER TABLE memberships ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+safeAlter('ALTER TABLE projects ADD COLUMN status TEXT NOT NULL DEFAULT "active"');
+safeAlter('ALTER TABLE projects ADD COLUMN updated_at TEXT');
+safeAlter('ALTER TABLE channels ADD COLUMN is_dm INTEGER NOT NULL DEFAULT 0');
+safeAlter('ALTER TABLE channels ADD COLUMN dm_user_id TEXT REFERENCES users(id) ON DELETE SET NULL');
+safeAlter('ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
+safeAlter("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
+safeAlter('ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0');
+safeAlter('ALTER TABLE issues ADD COLUMN start_date TEXT');
+safeAlter("ALTER TABLE issues ADD COLUMN task_category TEXT DEFAULT 'Development'");
+safeAlter('ALTER TABLE issues ADD COLUMN progress INTEGER NOT NULL DEFAULT 0');
+safeAlter('ALTER TABLE documents ADD COLUMN parent_id TEXT REFERENCES documents(id) ON DELETE SET NULL');
+safeAlter('ALTER TABLE documents ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0');
+safeAlter("ALTER TABLE meetings ADD COLUMN transcript TEXT NOT NULL DEFAULT ''");
+safeAlter("ALTER TABLE meetings ADD COLUMN summary TEXT NOT NULL DEFAULT ''");
+safeAlter("ALTER TABLE meetings ADD COLUMN action_items TEXT NOT NULL DEFAULT '[]'");
+safeAlter('ALTER TABLE meetings ADD COLUMN summary_document_id TEXT');
+safeAlter('ALTER TABLE meeting_participants ADD COLUMN transcription_consent INTEGER NOT NULL DEFAULT 0');
+// Non-destructive upgrade of issues CHECK constraint to support 'todo' column
 try {
-    rawDb.exec('ALTER TABLE channels ADD COLUMN is_dm INTEGER NOT NULL DEFAULT 0');
+    const tableDef = rawDb
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'issues'")
+        .get();
+    if (tableDef?.sql && !tableDef.sql.includes("'todo'")) {
+        rawDb.exec('PRAGMA foreign_keys = OFF;');
+        rawDb.exec('BEGIN;');
+        rawDb.exec(`
+      CREATE TABLE issues_migrated (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        issue_key TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        type TEXT NOT NULL CHECK(type IN ('epic', 'story', 'task', 'bug', 'subtask')),
+        task_category TEXT DEFAULT 'Development',
+        status TEXT NOT NULL CHECK(status IN ('backlog', 'todo', 'in_progress', 'review', 'done')),
+        priority TEXT NOT NULL CHECK(priority IN ('urgent', 'high', 'medium', 'low')),
+        assignee_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        reporter_id TEXT NOT NULL REFERENCES users(id),
+        estimate_points INTEGER,
+        progress INTEGER NOT NULL DEFAULT 0,
+        start_date TEXT,
+        due_date TEXT,
+        sprint_id TEXT REFERENCES sprints(id) ON DELETE SET NULL,
+        labels TEXT NOT NULL DEFAULT '[]',
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(tenant_id, issue_key)
+      );
+      INSERT INTO issues_migrated (
+        id, tenant_id, project_id, issue_key, title, description, type, task_category,
+        status, priority, assignee_id, reporter_id, estimate_points, progress,
+        start_date, due_date, sprint_id, labels, version, created_at, updated_at
+      )
+      SELECT
+        id, tenant_id, project_id, issue_key, title, description, type,
+        COALESCE(task_category, 'Development'),
+        status, priority, assignee_id, reporter_id, estimate_points,
+        CASE WHEN status = 'done' THEN 100 WHEN status = 'review' THEN 80 WHEN status = 'in_progress' THEN 45 ELSE COALESCE(progress, 0) END,
+        start_date, due_date, sprint_id, labels, version, created_at, updated_at
+      FROM issues;
+      DROP TABLE issues;
+      ALTER TABLE issues_migrated RENAME TO issues;
+      CREATE INDEX IF NOT EXISTS idx_issues_tenant_project ON issues(tenant_id, project_id);
+      CREATE INDEX IF NOT EXISTS idx_issues_status ON issues(tenant_id, status);
+      CREATE INDEX IF NOT EXISTS idx_issues_assignee ON issues(tenant_id, assignee_id);
+      CREATE INDEX IF NOT EXISTS idx_issues_reporter ON issues(tenant_id, reporter_id);
+    `);
+        rawDb.exec('COMMIT;');
+        rawDb.exec('PRAGMA foreign_keys = ON;');
+    }
 }
-catch { }
-try {
-    rawDb.exec('ALTER TABLE channels ADD COLUMN dm_user_id TEXT REFERENCES users(id) ON DELETE SET NULL');
+catch (migErr) {
+    try {
+        rawDb.exec('ROLLBACK;');
+    }
+    catch { }
+    try {
+        rawDb.exec('PRAGMA foreign_keys = ON;');
+    }
+    catch { }
+    console.error('Issues migration warning:', migErr);
 }
-catch { }
-try {
-    rawDb.exec('ALTER TABLE messages ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
-}
-catch { }
-try {
-    rawDb.exec("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
-}
-catch { }
-try {
-    rawDb.exec('ALTER TABLE messages ADD COLUMN is_edited INTEGER NOT NULL DEFAULT 0');
-}
-catch { }
 export const db = {
     raw: rawDb,
     /**
@@ -48,24 +122,21 @@ export const db = {
         const detailsJson = JSON.stringify(input.details || {});
         const ipAddress = input.ipAddress || '127.0.0.1';
         const userAgent = input.userAgent || 'system';
-        // Get latest audit event hash for this tenant (Genesis hash if first event)
         const lastEventStmt = rawDb.prepare('SELECT event_hash FROM audit_events WHERE tenant_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1');
         const lastEvent = lastEventStmt.get(input.tenantId);
         const prevHash = lastEvent ? lastEvent.event_hash : '0'.repeat(64);
-        // Compute cryptographic chain hash
         const rawToHash = `${prevHash}|${id}|${input.tenantId}|${input.action}|${input.actorId}|${createdAt}|${detailsJson}`;
         const eventHash = sha256(rawToHash);
-        const insertStmt = rawDb.prepare(`
+        rawDb.prepare(`
       INSERT INTO audit_events (
         id, tenant_id, actor_id, actor_email, action, resource_type, resource_id,
         details, ip_address, user_agent, prev_hash, event_hash, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-        insertStmt.run(id, input.tenantId, input.actorId, input.actorEmail, input.action, input.resourceType, input.resourceId, detailsJson, ipAddress, userAgent, prevHash, eventHash, createdAt);
+    `).run(id, input.tenantId, input.actorId, input.actorEmail, input.action, input.resourceType, input.resourceId, detailsJson, ipAddress, userAgent, prevHash, eventHash, createdAt);
+        return id;
     },
     /**
      * Cryptographically verifies the audit log hash chain for a tenant.
-     * Returns validity status and event count.
      */
     verifyAuditIntegrity(tenantId) {
         const stmt = rawDb.prepare('SELECT * FROM audit_events WHERE tenant_id = ? ORDER BY created_at ASC, rowid ASC');
@@ -91,35 +162,35 @@ export const db = {
             }
             expectedPrevHash = row.event_hash;
         }
-        return { isValid: true, count: rows.length };
+        return {
+            isValid: true,
+            count: rows.length,
+            latestHash: expectedPrevHash,
+        };
     },
     /**
      * Cycle detection algorithm for issue dependency links.
-     * Checks whether adding a directed link from source -> target creates a cycle.
      */
     detectDependencyCycle(tenantId, sourceIssueId, targetIssueId) {
         if (sourceIssueId === targetIssueId)
             return true;
         const stmt = rawDb.prepare("SELECT source_issue_id, target_issue_id FROM dependency_links WHERE tenant_id = ? AND type = 'blocks'");
         const links = stmt.all(tenantId);
-        // Adjacency graph
         const adj = new Map();
         for (const link of links) {
             if (!adj.has(link.source_issue_id))
                 adj.set(link.source_issue_id, []);
             adj.get(link.source_issue_id).push(link.target_issue_id);
         }
-        // Add candidate edge: sourceIssueId blocks targetIssueId
         if (!adj.has(sourceIssueId))
             adj.set(sourceIssueId, []);
         adj.get(sourceIssueId).push(targetIssueId);
-        // Run DFS to detect cycle starting from targetIssueId to see if it reaches sourceIssueId
         const visited = new Set();
         const stack = [targetIssueId];
         while (stack.length > 0) {
             const curr = stack.pop();
             if (curr === sourceIssueId) {
-                return true; // Cycle detected!
+                return true;
             }
             if (!visited.has(curr)) {
                 visited.add(curr);
@@ -130,5 +201,26 @@ export const db = {
             }
         }
         return false;
+    },
+    /**
+     * Persists a sequenced realtime event for reconnect recovery and serverless compatibility.
+     */
+    appendRealtimeEvent(tenantId, scope, targetId, eventType, payload) {
+        const id = crypto.randomUUID();
+        const createdAt = new Date().toISOString();
+        const result = rawDb.prepare(`
+      INSERT INTO realtime_events (id, tenant_id, scope, target_id, event_type, payload, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, tenantId, scope, targetId, eventType, JSON.stringify(payload ?? {}), createdAt);
+        return Number(result.lastInsertRowid || 0);
+    },
+    getRealtimeEventsSince(tenantId, sinceSeq, limit = 100) {
+        return rawDb.prepare(`
+      SELECT seq, id, tenant_id, scope, target_id, event_type, payload, created_at
+      FROM realtime_events
+      WHERE tenant_id = ? AND seq > ?
+      ORDER BY seq ASC
+      LIMIT ?
+    `).all(tenantId, sinceSeq, limit);
     },
 };

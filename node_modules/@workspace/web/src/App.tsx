@@ -1,588 +1,668 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from './api.js';
-import { Header } from './components/Header.js';
-import { Sidebar, ActiveTab } from './components/Sidebar.js';
-import { AgileBoardView } from './components/AgileBoardView.js';
-import { ChannelsView } from './components/ChannelsView.js';
-import { MeetingsView } from './components/MeetingsView.js';
-import { KnowledgeView } from './components/KnowledgeView.js';
-import { SecurityAdminView } from './components/SecurityAdminView.js';
+import { navigate, useAppRoute } from './router.js';
+import { realtimeBus, useRealtime } from './hooks/useRealtime.js';
+import { BreadcrumbItem, Skeleton, useToast } from './components/ui/index.js';
+import { ConnectionStatusBanner, NotFoundState } from './components/shell/SystemStates.js';
+import { Sidebar } from './components/shell/Sidebar.js';
+import { Header } from './components/shell/Header.js';
+import { LandingPage } from './components/public/LandingPage.js';
+import { AuthPage } from './components/auth/AuthPage.js';
+import { DashboardPage } from './components/dashboard/DashboardPage.js';
+import { AssignTaskModal } from './components/tasks/AssignTaskModal.js';
+import { MyTasksPage } from './components/tasks/MyTasksPage.js';
+import { AssignedByMePage } from './components/tasks/AssignedByMePage.js';
+import { CreateProjectModal, ProjectsDirectoryPage } from './components/projects/ProjectsDirectoryPage.js';
+import { ProjectOverviewPage } from './components/projects/ProjectOverviewPage.js';
+import { BacklogSprintsPage } from './components/projects/BacklogSprintsPage.js';
 import { IssueDetailDrawer } from './components/IssueDetailDrawer.js';
 import { CreateIssueModal } from './components/CreateIssueModal.js';
+import { ChannelsView } from './components/ChannelsView.js';
 import { CreateChannelModal } from './components/CreateChannelModal.js';
+import { MeetingsView } from './components/MeetingsView.js';
 import { FloatingMeetingWidget } from './components/FloatingMeetingWidget.js';
+import { CreateDocumentModal, KnowledgeView } from './components/KnowledgeView.js';
+import { NotificationsPage } from './components/NotificationsPage.js';
+import { AnalyticsPage } from './components/analytics/AnalyticsPage.js';
+import { PersonalSecurityPage } from './components/security/PersonalSecurityPage.js';
+import { SecurityAdminView } from './components/SecurityAdminView.js';
 import { CommandPalette } from './components/CommandPalette.js';
-import { AnixLogo } from './components/AnixLogo.js';
-import {
-  Zap,
-  ShieldCheck,
-  Lock,
-  ArrowRight,
-  Layers,
-  Sparkles,
-  CheckCircle2,
-  Users,
-} from 'lucide-react';
+import { can, Permissions } from '@workspace/shared';
 
-export function App() {
-  const [currentUser, setCurrentUser] = useState<any | null>(null);
-  const [currentTenant, setCurrentTenant] = useState<any | null>(null);
-  const [currentRole, setCurrentRole] = useState<string>('Owner');
-  const [allMemberships, setAllMemberships] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+export const App: React.FC = () => {
+  const route = useAppRoute();
+  const { pushToast } = useToast();
+  const { status: realtimeStatus, subscribe } = useRealtime();
 
-  // View state
-  const [activeTab, setActiveTab] = useState<ActiveTab>('agile');
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [user, setUser] = useState<any | null>(null);
+  const [role, setRole] = useState<string>('Member');
+  const [tenant, setTenant] = useState<any | null>(null);
+  const [memberships, setMemberships] = useState<any[]>([]);
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    const stored = localStorage.getItem('anix_theme');
+    return stored === 'light' ? 'light' : 'dark';
+  });
 
-  // Domain data
+  // Core workspace data
   const [projects, setProjects] = useState<any[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
-  const [sprints, setSprints] = useState<any[]>([]);
-  const [issues, setIssues] = useState<any[]>([]);
-  const [channels, setChannels] = useState<any[]>([]);
-  const [selectedChannelId, setSelectedChannelId] = useState<string>('');
-  const [spaces, setSpaces] = useState<any[]>([]);
-  const [selectedSpaceId, setSelectedSpaceId] = useState<string>('');
-  const [meetings, setMeetings] = useState<any[]>([]);
-  const [activeMeeting, setActiveMeeting] = useState<any | null>(null);
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const [myOpenTasksCount, setMyOpenTasksCount] = useState(0);
+  const [refreshCounter, setRefreshCounter] = useState(0);
 
-  // Modals & Drawers
-  const [selectedIssue, setSelectedIssue] = useState<any | null>(null);
+  // Shell UI states
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+
+  // Global modals & drawers
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignDefaultProjectId, setAssignDefaultProjectId] = useState<string | undefined>(undefined);
   const [createIssueOpen, setCreateIssueOpen] = useState(false);
+  const [createIssueProjectId, setCreateIssueProjectId] = useState<string | undefined>(undefined);
+  const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [createDocOpen, setCreateDocOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [drawerIssue, setDrawerIssue] = useState<any | null>(null);
 
-  // Login form state
-  const [loginEmail, setLoginEmail] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [loginTotp, setLoginTotp] = useState('');
-  const [mfaRequired, setMfaRequired] = useState(false);
-  const [loginError, setLoginError] = useState<string | null>(null);
+  // Meeting PiP state
+  const [activeMeeting, setActiveMeeting] = useState<any | null>(null);
+  const [meetingRequest, setMeetingRequest] = useState<{ title: string; channelId?: string } | null>(null);
 
-  // Initialize and check session
-  const initApp = async () => {
+  // Backlog global route selected project + data
+  const [backlogIssues, setBacklogIssues] = useState<any[]>([]);
+  const [backlogSprints, setBacklogSprints] = useState<any[]>([]);
+
+  // Apply theme token attribute cleanly
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('anix_theme', theme);
+  }, [theme]);
+
+  const bumpRefresh = useCallback(() => setRefreshCounter((c) => c + 1), []);
+
+  const hydrateWorkspaceShell = useCallback(async (userRole: string) => {
     try {
-      setLoading(true);
-      const data = await api.auth.me();
-      setCurrentUser(data.user);
-      setCurrentTenant(data.tenant);
-      setCurrentRole(data.role);
-      setAllMemberships(data.memberships);
-      await loadTenantData();
-    } catch {
-      setCurrentUser(null);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadTenantData = async () => {
-    try {
-      const [projs, chans, spcs, mtgs] = await Promise.all([
-        api.projects.list(),
-        api.channels.list(),
-        api.documents.listSpaces(),
-        api.meetings.list(),
+      const [projRes, notifRes, chanRes, myTasksRes] = await Promise.all([
+        can(userRole, Permissions.PROJECT_READ) ? api.projects.list().catch(() => []) : Promise.resolve([]),
+        api.notifications.list('all').catch(() => ({ items: [], unreadCount: 0 })),
+        can(userRole, Permissions.CHANNEL_READ) ? api.channels.list().catch(() => []) : Promise.resolve([]),
+        can(userRole, Permissions.ISSUE_READ) ? api.issues.listMine().catch(() => []) : Promise.resolve([]),
       ]);
 
-      setMeetings(mtgs || []);
-
-      setProjects(projs);
-      if (projs.length > 0) {
-        const activeProjId = projs[0].id;
-        setSelectedProjectId(activeProjId);
-        const [projIssues, projSprints] = await Promise.all([
-          api.issues.list({ projectId: activeProjId }),
-          api.projects.listSprints(activeProjId),
-        ]);
-        setIssues(projIssues);
-        setSprints(projSprints);
-      }
-
-      setChannels(chans);
-      if (chans.length > 0) {
-        setSelectedChannelId(chans[0].id);
-      }
-
-      setSpaces(spcs);
-      if (spcs.length > 0) {
-        setSelectedSpaceId(spcs[0].id);
-      }
-    } catch (err) {
-      console.error('Failed to load tenant data:', err);
-    }
-  };
-
-  useEffect(() => {
-    initApp();
+      setProjects(projRes || []);
+      setNotifications(notifRes.items || []);
+      setUnreadNotifCount(notifRes.unreadCount || 0);
+      setUnreadChatCount((chanRes || []).reduce((acc: number, c: any) => acc + (Number(c.unreadCount) || 0), 0));
+      setMyOpenTasksCount((myTasksRes || []).filter((t: any) => t.status !== 'done').length);
+    } catch {}
   }, []);
 
-  const refreshIssues = async () => {
-    if (!selectedProjectId) return;
+  const hydrateAuth = useCallback(async () => {
     try {
-      const [projIssues, projSprints] = await Promise.all([
-        api.issues.list({ projectId: selectedProjectId }),
-        api.projects.listSprints(selectedProjectId),
-      ]);
-      setIssues(projIssues);
-      setSprints(projSprints);
-    } catch (err) {
-      console.error('Refresh issues error:', err);
-    }
-  };
-
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoginError(null);
-    try {
-      const res = await api.auth.login({
-        email: loginEmail,
-        password: loginPassword,
-        totpCode: loginTotp || undefined,
-      });
-
-      if (res.requireMfa) {
-        setMfaRequired(true);
-        return;
+      const me = await api.auth.me();
+      setUser(me.user);
+      setRole(me.role);
+      setTenant(me.tenant);
+      setMemberships(me.memberships || []);
+      if (me.theme === 'dark' || me.theme === 'light') {
+        setTheme(me.theme);
       }
-
-      localStorage.setItem('auth_token', res.token);
-      await initApp();
-    } catch (err: any) {
-      setLoginError(err.message);
+      realtimeBus.connect();
+      await hydrateWorkspaceShell(me.role);
+    } catch {
+      setUser(null);
+      setTenant(null);
+      setMemberships([]);
+    } finally {
+      setBootstrapping(false);
     }
-  };
+  }, [hydrateWorkspaceShell]);
 
-  // Quick One-Click Demo Persona Login
-  const handleDemoLogin = async (email: string) => {
-    setLoginError(null);
-    try {
-      const res = await api.auth.login({
-        email,
-        password: 'Password12345!',
+  useEffect(() => {
+    hydrateAuth();
+  }, [hydrateAuth]);
+
+  // Session expiry listener
+  useEffect(() => {
+    const onExpired = () => {
+      localStorage.removeItem('auth_token');
+      realtimeBus.disconnect();
+      setUser(null);
+      setTenant(null);
+      setActiveMeeting(null);
+      pushToast({ tone: 'error', title: 'Session expired', message: 'Please sign in again to continue.' });
+      navigate('/login', true);
+    };
+    window.addEventListener('anix:session-expired', onExpired);
+    return () => window.removeEventListener('anix:session-expired', onExpired);
+  }, [pushToast]);
+
+  // Global Cmd/Ctrl+K shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (!user) return;
+        e.preventDefault();
+        setCommandOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [user]);
+
+  // Realtime notification & task updates
+  useEffect(() => {
+    if (!user) return;
+    const uNotif = subscribe('notification:new', (notif: any) => {
+      setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)].slice(0, 50));
+      setUnreadNotifCount((c) => c + 1);
+      pushToast({
+        tone: 'info',
+        title: notif.actorName ? `From ${notif.actorName}` : 'New notification',
+        message: notif.payload?.message || 'Workspace update received',
       });
-      localStorage.setItem('auth_token', res.token);
-      await initApp();
-    } catch (err: any) {
-      setLoginError(err.message);
+    });
+    const uIssue = subscribe('issue:created', () => bumpRefresh());
+    const uIssueUpd = subscribe('issue:updated', () => bumpRefresh());
+    return () => {
+      uNotif();
+      uIssue();
+      uIssueUpd();
+    };
+  }, [user, subscribe, pushToast, bumpRefresh]);
+
+  // Route guard enforcement
+  useEffect(() => {
+    if (bootstrapping) return;
+    const isPublic =
+      route.page === 'landing' ||
+      route.page === 'login' ||
+      route.page === 'forgot-password' ||
+      route.page === 'reset-password';
+
+    if (!user && !isPublic) {
+      navigate('/login', true);
+    } else if (user && route.page === 'login') {
+      navigate('/app', true);
+    }
+  }, [bootstrapping, user, route.page]);
+
+  // Load top-level /app/backlog data when active
+  useEffect(() => {
+    if (!user || route.page !== 'backlog' || !projects[0]) return;
+    const pid = projects[0].id;
+    Promise.all([api.issues.list({ projectId: pid }), api.projects.listSprints(pid)])
+      .then(([iss, spr]) => {
+        setBacklogIssues(iss || []);
+        setBacklogSprints(spr || []);
+      })
+      .catch(() => {});
+  }, [user, route.page, projects, refreshCounter]);
+
+  const handleToggleTheme = async () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    if (user) {
+      api.auth.updatePreferences(next).catch(() => {});
     }
   };
 
   const handleSwitchTenant = async (tenantId: string) => {
     try {
-      await api.auth.switchTenant(tenantId);
-      await initApp();
+      const res = await api.auth.switchTenant(tenantId);
+      setTenant(res.tenant);
+      setRole(res.role);
+      setActiveMeeting(null);
+      realtimeBus.disconnect();
+      realtimeBus.connect();
+      await hydrateWorkspaceShell(res.role);
+      bumpRefresh();
+      navigate('/app');
+      pushToast({ tone: 'success', title: `Switched to ${res.tenant.name}`, message: `Role: ${res.role}` });
     } catch (err: any) {
-      alert(`Switch organization failed: ${err.message}`);
+      pushToast({ tone: 'error', title: 'Organization switch failed', message: err?.message });
     }
-  };
-
-  const handleSwitchRole = (role: string) => {
-    setCurrentRole(role);
   };
 
   const handleLogout = async () => {
     try {
       await api.auth.logout();
-    } finally {
-      localStorage.removeItem('auth_token');
-      setCurrentUser(null);
-      setCurrentTenant(null);
-    }
+    } catch {}
+    localStorage.removeItem('auth_token');
+    realtimeBus.disconnect();
+    setUser(null);
+    setTenant(null);
+    setActiveMeeting(null);
+    navigate('/');
+    pushToast({ tone: 'info', title: 'Signed out' });
   };
 
-  if (loading) {
+  const handleMarkNotificationRead = async (id: string) => {
+    try {
+      await api.notifications.markRead(id);
+      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, readAt: new Date().toISOString() } : n)));
+      setUnreadNotifCount((c) => Math.max(0, c - 1));
+    } catch {}
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    try {
+      await api.notifications.markAllRead();
+      const now = new Date().toISOString();
+      setNotifications((prev) => prev.map((n) => ({ ...n, readAt: n.readAt || now })));
+      setUnreadNotifCount(0);
+    } catch {}
+  };
+
+  const breadcrumbs: BreadcrumbItem[] = useMemo(() => {
+    const root: BreadcrumbItem = { label: tenant?.name || 'Workspace', onClick: () => navigate('/app') };
+    switch (route.page) {
+      case 'dashboard':
+        return [root, { label: 'Home' }];
+      case 'my-tasks':
+        return [root, { label: 'My Tasks' }];
+      case 'assigned-by-me':
+        return [root, { label: 'Assigned By Me' }];
+      case 'projects':
+        return [root, { label: 'Projects' }];
+      case 'project-detail': {
+        const proj = projects.find((p) => p.id === route.projectId);
+        const list: BreadcrumbItem[] = [
+          root,
+          { label: 'Projects', onClick: () => navigate('/app/projects') },
+          { label: proj ? `${proj.key} — ${proj.name}` : 'Project', onClick: () => navigate(`/app/projects/${route.projectId}/overview`) },
+        ];
+        if (route.issueKey) list.push({ label: route.issueKey });
+        else list.push({ label: route.tab.charAt(0).toUpperCase() + route.tab.slice(1) });
+        return list;
+      }
+      case 'backlog':
+        return [root, { label: 'Backlog & Sprints' }];
+      case 'chat':
+        return [root, { label: 'Channels & DMs' }];
+      case 'meetings':
+        return [root, { label: 'Meetings & Huddles' }];
+      case 'docs':
+        return [root, { label: 'Knowledge Base' }];
+      case 'analytics':
+        return [root, { label: 'Analytics' }];
+      case 'notifications':
+        return [root, { label: 'Notifications' }];
+      case 'security':
+        return [root, { label: 'Personal Security' }];
+      case 'admin':
+        return [root, { label: 'Admin Center' }, { label: route.tab.charAt(0).toUpperCase() + route.tab.slice(1) }];
+      default:
+        return [root];
+    }
+  }, [route, tenant?.name, projects]);
+
+  if (bootstrapping) {
     return (
-      <div className="h-screen w-screen bg-[#070A11] anix-grid-pattern flex flex-col items-center justify-center relative overflow-hidden select-none">
-        {/* Ambient Glow Orbs */}
-        <div className="anix-ambient-orb w-96 h-96 -top-20 -left-20 bg-cyan-500/20" />
-        <div className="anix-ambient-orb w-96 h-96 -bottom-20 -right-20 bg-indigo-500/20" />
-
-        <div className="relative z-10 flex flex-col items-center space-y-6">
-          {/* Animated ANIX Master Emblem */}
-          <AnixLogo size="lg" showSubtitle={false} showBadge={false} />
-
-          {/* High-tech Loading Progress */}
-          <div className="w-64 space-y-2">
-            <div className="h-1.5 w-full bg-white/10 rounded-full overflow-hidden relative">
-              <div
-                className="h-full bg-gradient-to-r from-cyan-400 via-indigo-500 to-pink-500 rounded-full animate-pulse"
-                style={{
-                  width: '100%',
-                  animation: 'anix-gradient-flow 2s infinite ease-in-out',
-                }}
-              />
-            </div>
-            <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-widest text-cyan-300">
-              <span className="flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
-                KERNEL v2.4 INITIALIZING
-              </span>
-              <span className="text-slate-400 font-bold">100%</span>
-            </div>
-          </div>
-
-          <div className="text-[11px] text-slate-400 font-mono tracking-wider flex items-center gap-2">
-            <span>ASVS L2 Security</span>
-            <span>•</span>
-            <span>Zero-Trust RLS</span>
-            <span>•</span>
-            <span>WebRTC Signaling</span>
-          </div>
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center p-6">
+        <div className="w-full max-w-md space-y-3">
+          <Skeleton className="h-8 w-40 mx-auto" />
+          <Skeleton className="h-32 w-full rounded-2xl" />
         </div>
       </div>
     );
   }
 
-  // Unauthenticated: Sleek Login & Demo Persona Selector
-  if (!currentUser) {
+  // Public routes
+  if (route.page === 'landing') {
+    return <LandingPage isAuthenticated={Boolean(user)} theme={theme} onToggleTheme={handleToggleTheme} />;
+  }
+
+  if (route.page === 'login' || route.page === 'forgot-password' || route.page === 'reset-password') {
     return (
-      <div className="min-h-screen bg-[#070A11] anix-grid-pattern flex flex-col items-center justify-center p-4 selection:bg-cyan-500/30 relative overflow-hidden">
-        {/* Ambient Radial Lights */}
-        <div className="anix-ambient-orb w-[500px] h-[500px] -top-32 left-1/4 bg-cyan-500/15" />
-        <div className="anix-ambient-orb w-[500px] h-[500px] -bottom-32 right-1/4 bg-fuchsia-600/15" />
-
-        <div className="w-full max-w-lg space-y-6 relative z-10">
-          {/* Hero Header with ANIX Master Brand */}
-          <div className="flex flex-col items-center text-center space-y-3">
-            <AnixLogo size="lg" showSubtitle={true} showBadge={true} />
-
-            <p className="text-xs text-slate-300 max-w-md font-medium tracking-wide">
-              Autonomous Collaboration Platform combining Jira Agile, Lark Realtime Chat, Zoom Video Huddles & Notion Knowledge Base.
-            </p>
-
-            {/* Architecture Capability Tags */}
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <span className="text-[10px] font-mono uppercase px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/10 text-cyan-300 font-semibold flex items-center gap-1.5 shadow-sm">
-                <ShieldCheck className="w-3 h-3 text-cyan-400" />
-                OWASP ASVS L2
-              </span>
-              <span className="text-[10px] font-mono uppercase px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/10 text-indigo-300 font-semibold flex items-center gap-1.5 shadow-sm">
-                <Lock className="w-3 h-3 text-indigo-400" />
-                Row-Level Security
-              </span>
-              <span className="text-[10px] font-mono uppercase px-2.5 py-1 rounded-full bg-white/[0.04] border border-white/10 text-pink-300 font-semibold flex items-center gap-1.5 shadow-sm">
-                <Sparkles className="w-3 h-3 text-pink-400" />
-                High-Fidelity WebRTC
-              </span>
-            </div>
-          </div>
-
-          {/* Quick Demo Personas */}
-          <div className="glass-panel p-4 rounded-2xl border border-white/10 space-y-3 shadow-xl">
-            <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              <span className="flex items-center gap-1.5 font-anix">
-                <Zap className="w-3.5 h-3.5 text-amber-400" />
-                Instant Demo Access
-              </span>
-              <span className="text-[10px] font-mono text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                READY TO TEST
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                onClick={() => handleDemoLogin('owner@acme.com')}
-                className="p-3 rounded-xl bg-white/[0.03] hover:bg-cyan-500/10 border border-white/10 hover:border-cyan-500/40 text-left transition duration-200 group relative overflow-hidden"
-              >
-                <div className="font-semibold text-white group-hover:text-cyan-300 flex items-center justify-between">
-                  <span>Alice Vance</span>
-                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">Owner</span>
-                </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">Acme Corp • Full Control</div>
-              </button>
-
-              <button
-                onClick={() => handleDemoLogin('admin@acme.com')}
-                className="p-3 rounded-xl bg-white/[0.03] hover:bg-indigo-500/10 border border-white/10 hover:border-indigo-500/40 text-left transition duration-200 group relative overflow-hidden"
-              >
-                <div className="font-semibold text-white group-hover:text-indigo-300 flex items-center justify-between">
-                  <span>Bob Smith</span>
-                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">Admin</span>
-                </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">Acme Corp • SysAdmin</div>
-              </button>
-
-              <button
-                onClick={() => handleDemoLogin('dev@acme.com')}
-                className="p-3 rounded-xl bg-white/[0.03] hover:bg-emerald-500/10 border border-white/10 hover:border-emerald-500/40 text-left transition duration-200 group relative overflow-hidden"
-              >
-                <div className="font-semibold text-white group-hover:text-emerald-300 flex items-center justify-between">
-                  <span>Charlie Day</span>
-                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">Member</span>
-                </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">Acme Corp • Engineering</div>
-              </button>
-
-              <button
-                onClick={() => handleDemoLogin('tony@stark.com')}
-                className="p-3 rounded-xl bg-white/[0.03] hover:bg-amber-500/10 border border-white/10 hover:border-amber-500/40 text-left transition duration-200 group relative overflow-hidden"
-              >
-                <div className="font-semibold text-white group-hover:text-amber-300 flex items-center justify-between">
-                  <span>Tony Stark</span>
-                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">Tenant B</span>
-                </div>
-                <div className="text-[10px] text-slate-400 mt-0.5">Stark Ind. • Cross-Isolation</div>
-              </button>
-            </div>
-          </div>
-
-          {/* Standard Login Form with Animated Border Beam */}
-          <div className="anix-beam-card p-[1px] shadow-2xl">
-            <div className="anix-beam-inner p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200 font-anix">
-                  {mfaRequired ? 'Multi-Factor Challenge' : 'Enterprise Credentials'}
-                </h2>
-                <span className="text-[10px] font-mono text-cyan-400 bg-cyan-500/10 px-2 py-0.5 rounded border border-cyan-500/20">
-                  SHA-256 SESSION
-                </span>
-              </div>
-
-              {loginError && (
-                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-300">
-                  {loginError}
-                </div>
-              )}
-
-              <form onSubmit={handleLogin} className="space-y-3.5">
-                {!mfaRequired ? (
-                  <>
-                    <div>
-                      <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
-                        Corporate Email
-                      </label>
-                      <input
-                        type="email"
-                        required
-                        placeholder="name@enterprise.com"
-                        value={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
-                        className="w-full bg-white/[0.04] border border-white/10 focus:border-cyan-400 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none transition shadow-inner"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
-                        Password
-                      </label>
-                      <input
-                        type="password"
-                        required
-                        placeholder="••••••••••••"
-                        value={loginPassword}
-                        onChange={(e) => setLoginPassword(e.target.value)}
-                        className="w-full bg-white/[0.04] border border-white/10 focus:border-cyan-400 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none transition shadow-inner"
-                      />
-                    </div>
-                  </>
-                ) : (
-                  <div>
-                    <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">
-                      Enter 6-Digit TOTP Code
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={6}
-                      placeholder="000000"
-                      value={loginTotp}
-                      onChange={(e) => setLoginTotp(e.target.value)}
-                      className="w-full text-center tracking-widest text-lg font-mono font-bold bg-white/[0.04] border border-white/10 rounded-xl py-2.5 text-white focus:outline-none focus:border-cyan-400 shadow-inner"
-                    />
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 via-indigo-600 to-pink-500 hover:from-cyan-400 hover:via-indigo-500 hover:to-pink-400 text-xs font-bold text-white shadow-lg shadow-indigo-600/30 transition duration-300 flex items-center justify-center gap-2 group"
-                >
-                  <span className="font-anix tracking-wider">
-                    {mfaRequired ? 'AUTHENTICATE MFA' : 'AUTHENTICATE & ENTER ANIX'}
-                  </span>
-                  <ArrowRight className="w-3.5 h-3.5 transition-transform duration-200 group-hover:translate-x-1" />
-                </button>
-              </form>
-            </div>
-          </div>
-
-          <div className="text-center text-[11px] text-slate-500 font-mono flex items-center justify-center gap-2">
-            <span>ANIX KERNEL v2.4</span>
-            <span>•</span>
-            <span>Zero-Trust Enterprise Isolation</span>
-          </div>
-        </div>
-      </div>
+      <AuthPage
+        mode={route.page}
+        resetToken={route.page === 'reset-password' ? route.token : undefined}
+        onAuthenticated={async (res) => {
+          setUser(res.user);
+          setRole(res.user?.role || 'Owner');
+          setTenant(res.tenant);
+          realtimeBus.connect();
+          await hydrateAuth();
+          navigate('/app', true);
+        }}
+      />
     );
   }
 
-  // Authenticated: Main Enterprise OS Workspace Shell
+  if (!user) {
+    return null;
+  }
+
+  const activeProjectId = route.page === 'project-detail' ? route.projectId : projects[0]?.id;
+  const activeChannelId = route.page === 'chat' ? route.channelId : undefined;
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0B0F17] overflow-hidden select-none">
-      {/* Top Header */}
-      <Header
-        currentTenant={currentTenant}
-        currentUser={currentUser}
-        currentRole={currentRole}
-        allMemberships={allMemberships}
-        onSwitchTenant={handleSwitchTenant}
-        onSwitchRole={handleSwitchRole}
-        onOpenSearch={() => setCommandPaletteOpen(true)}
-        onOpenSecurity={() => setActiveTab('security')}
-        onOpenMfa={() => setActiveTab('security')}
-        onOpenSessions={() => setActiveTab('security')}
-        onStartInstantMeeting={() => setActiveTab('meetings')}
-        onLogout={handleLogout}
+    <div className="min-h-screen flex bg-[var(--app-bg)] text-[var(--text-primary)] overflow-x-hidden">
+      <Sidebar
+        route={route}
+        role={role}
+        tenant={tenant}
+        selectedProjectId={activeProjectId}
+        selectedChannelId={activeChannelId}
+        myOpenTasksCount={myOpenTasksCount}
+        unreadChatCount={unreadChatCount}
+        unreadNotifCount={unreadNotifCount}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        mobileMoreOpen={mobileMoreOpen}
+        onSetMobileMoreOpen={setMobileMoreOpen}
       />
 
-      {/* Main OS Body: Sidebar + Active View */}
-      <div className="flex-1 flex overflow-hidden">
-        <Sidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          projects={projects}
-          channels={channels}
-          spaces={spaces}
-          meetings={meetings}
-          selectedProjectId={selectedProjectId}
-          selectedChannelId={selectedChannelId}
-          selectedSpaceId={selectedSpaceId}
-          onSelectProject={(id) => {
-            setSelectedProjectId(id);
-            refreshIssues();
+      <div className="flex-1 flex flex-col min-w-0">
+        <ConnectionStatusBanner status={realtimeStatus} />
+
+        <Header
+          breadcrumbs={breadcrumbs}
+          currentTenant={tenant}
+          currentUser={user}
+          currentRole={role}
+          allMemberships={memberships}
+          realtimeStatus={realtimeStatus}
+          theme={theme}
+          notifications={notifications}
+          unreadCount={unreadNotifCount}
+          onToggleTheme={handleToggleTheme}
+          onSwitchTenant={handleSwitchTenant}
+          onOpenSearch={() => setCommandOpen(true)}
+          onOpenMobileMenu={() => setMobileMoreOpen(true)}
+          onAssignTask={() => {
+            setAssignDefaultProjectId(activeProjectId);
+            setAssignModalOpen(true);
           }}
-          onSelectChannel={setSelectedChannelId}
-          onSelectSpace={setSelectedSpaceId}
-          onOpenCreateIssue={() => setCreateIssueOpen(true)}
-          onOpenCreateChannel={() => setCreateChannelOpen(true)}
-          onStartInstantMeeting={() => setActiveTab('meetings')}
+          onCreateIssue={() => {
+            setCreateIssueProjectId(activeProjectId);
+            setCreateIssueOpen(true);
+          }}
+          onCreateProject={() => setCreateProjectOpen(true)}
+          onCreateChannel={() => setCreateChannelOpen(true)}
+          onCreateDocument={() => setCreateDocOpen(true)}
+          onStartMeeting={() => navigate('/app/meetings')}
+          onMarkNotificationRead={handleMarkNotificationRead}
+          onMarkAllRead={handleMarkAllNotificationsRead}
+          onOpenNotificationTarget={(n) => {
+            handleMarkNotificationRead(n.id);
+            if (n.payload?.link) navigate(n.payload.link);
+            else navigate('/app/notifications');
+          }}
+          onLogout={handleLogout}
         />
 
-        <main className="flex-1 flex flex-col overflow-hidden relative">
-          {activeTab === 'agile' && (
-            <AgileBoardView
-              issues={issues}
-              sprints={sprints}
-              currentRole={currentRole}
-              onRefreshIssues={refreshIssues}
-              onSelectIssue={setSelectedIssue}
-              onOpenCreateIssue={() => setCreateIssueOpen(true)}
+        <main id="main-content" className="flex-1 min-w-0 pb-16 md:pb-0">
+          {route.page === 'dashboard' && (
+            <DashboardPage
+              currentUser={user}
+              currentRole={role}
+              currentTenant={tenant}
+              projects={projects}
+              onOpenAssignModal={() => {
+                setAssignDefaultProjectId(activeProjectId);
+                setAssignModalOpen(true);
+              }}
+              onOpenCreateIssue={() => {
+                setCreateIssueProjectId(activeProjectId);
+                setCreateIssueOpen(true);
+              }}
+              onOpenCreateDocument={() => setCreateDocOpen(true)}
+              onOpenIssue={(iss) => setDrawerIssue(iss)}
+              refreshTrigger={refreshCounter}
             />
           )}
 
-          {activeTab === 'channels' && (
-            <ChannelsView
-              channels={channels}
-              selectedChannelId={selectedChannelId}
-              currentUser={currentUser}
-              currentRole={currentRole}
+          {route.page === 'my-tasks' && (
+            <MyTasksPage
+              currentUser={user}
+              currentRole={role}
               projects={projects}
-              onSelectChannel={setSelectedChannelId}
-              onRefreshChannels={loadTenantData}
-              onStartHuddle={async (channel) => {
-                try {
-                  const mtg = await api.meetings.create({
-                    title: `#${channel.name} Video Huddle`,
-                    channelId: channel.id,
-                  });
-                  setActiveMeeting(mtg);
-                  setActiveTab('meetings');
-                } catch (err: any) {
-                  alert(`Failed to start huddle: ${err.message}`);
-                }
+              onOpenAssignModal={() => {
+                setAssignDefaultProjectId(activeProjectId);
+                setAssignModalOpen(true);
+              }}
+              onOpenIssue={(iss) => setDrawerIssue(iss)}
+              refreshTrigger={refreshCounter}
+            />
+          )}
+
+          {route.page === 'assigned-by-me' && (
+            <AssignedByMePage
+              currentRole={role}
+              projects={projects}
+              onOpenAssignModal={() => {
+                setAssignDefaultProjectId(activeProjectId);
+                setAssignModalOpen(true);
+              }}
+              onOpenIssue={(iss) => setDrawerIssue(iss)}
+              refreshTrigger={refreshCounter}
+            />
+          )}
+
+          {route.page === 'projects' && (
+            <ProjectsDirectoryPage
+              projects={projects}
+              currentRole={role}
+              onRefreshProjects={() => hydrateWorkspaceShell(role)}
+              onOpenCreateProject={() => setCreateProjectOpen(true)}
+            />
+          )}
+
+          {route.page === 'project-detail' && (
+            <ProjectOverviewPage
+              projectId={route.projectId}
+              tab={route.tab}
+              issueKey={route.issueKey}
+              currentRole={role}
+              onRefreshProjects={() => hydrateWorkspaceShell(role)}
+              onOpenAssignModal={(pid) => {
+                setAssignDefaultProjectId(pid);
+                setAssignModalOpen(true);
+              }}
+              onOpenCreateIssue={(pid) => {
+                setCreateIssueProjectId(pid);
+                setCreateIssueOpen(true);
+              }}
+              onSelectIssue={(iss) => setDrawerIssue(iss)}
+              refreshTrigger={refreshCounter}
+            />
+          )}
+
+          {route.page === 'backlog' && (
+            <div className="p-4 sm:p-6 max-w-7xl mx-auto">
+              {projects[0] ? (
+                <BacklogSprintsPage
+                  project={projects[0]}
+                  sprints={backlogSprints}
+                  issues={backlogIssues}
+                  currentRole={role}
+                  onRefresh={bumpRefresh}
+                  onSelectIssue={(iss) => setDrawerIssue(iss)}
+                  onCreateIssue={() => {
+                    setCreateIssueProjectId(projects[0].id);
+                    setCreateIssueOpen(true);
+                  }}
+                />
+              ) : (
+                <NotFoundState path="/app/backlog" onHome={() => navigate('/app/projects')} />
+              )}
+            </div>
+          )}
+
+          {route.page === 'chat' && (
+            <ChannelsView
+              currentUser={user}
+              currentRole={role}
+              projects={projects}
+              selectedChannelId={route.channelId}
+              onSelectChannel={(cid) => navigate(`/app/chat/${cid}`, true)}
+              onOpenCreateChannel={() => setCreateChannelOpen(true)}
+              onLaunchMeeting={(title, channelId) => {
+                setMeetingRequest({ title, channelId });
+                navigate('/app/meetings');
+              }}
+              onOpenIssue={(issueKey, projId) => {
+                if (projId) navigate(`/app/projects/${projId}/issues/${issueKey}`);
+                else setDrawerIssue({ id: issueKey, issue_key: issueKey });
+              }}
+              onUnreadTotalChange={setUnreadChatCount}
+            />
+          )}
+
+          {route.page === 'meetings' && (
+            <MeetingsView
+              currentRole={role}
+              currentUser={user}
+              currentTenant={tenant}
+              activeMeeting={activeMeeting}
+              meetingRequest={meetingRequest}
+              onMeetingRequestHandled={() => setMeetingRequest(null)}
+              onJoinMeeting={(mtg) => setActiveMeeting(mtg)}
+              onLeaveMeeting={() => setActiveMeeting(null)}
+              onOpenKnowledge={() => navigate('/app/docs')}
+            />
+          )}
+
+          {route.page === 'docs' && (
+            <KnowledgeView
+              currentRole={role}
+              projects={projects}
+              initialDocId={route.documentId}
+              onSelectDocId={(id) => navigate(id ? `/app/docs/${id}` : '/app/docs', true)}
+            />
+          )}
+
+          {route.page === 'analytics' && <AnalyticsPage currentRole={role} projects={projects} />}
+
+          {route.page === 'notifications' && (
+            <NotificationsPage
+              onUnreadCountChange={(cnt) => {
+                setUnreadNotifCount(cnt);
+                hydrateWorkspaceShell(role);
               }}
             />
           )}
 
-          {activeTab === 'meetings' && (
-            <MeetingsView
-              currentRole={currentRole}
-              currentUser={currentUser}
-              currentTenant={currentTenant}
-              activeMeeting={activeMeeting}
-              onJoinMeeting={(mtg) => setActiveMeeting(mtg)}
-              onLeaveMeeting={() => setActiveMeeting(null)}
-              onOpenKnowledge={() => setActiveTab('knowledge')}
+          {route.page === 'security' && (
+            <PersonalSecurityPage
+              currentUser={user}
+              onUserRefresh={hydrateAuth}
+              onSignedOutAll={() => {
+                localStorage.removeItem('auth_token');
+                realtimeBus.disconnect();
+                setUser(null);
+                navigate('/login', true);
+              }}
             />
           )}
 
-          {activeTab === 'knowledge' && (
-            <KnowledgeView
-              spaces={spaces}
-              selectedSpaceId={selectedSpaceId}
-              currentRole={currentRole}
-              onRefreshSpaces={loadTenantData}
-            />
-          )}
-
-          {activeTab === 'security' && (
+          {route.page === 'admin' && (
             <SecurityAdminView
-              currentRole={currentRole}
-              currentUser={currentUser}
-              currentTenant={currentTenant}
+              currentUser={user}
+              currentRole={role}
+              activeTab={route.tab}
+              onTenantUpdated={hydrateAuth}
             />
           )}
+
+          {route.page === 'not-found' && <NotFoundState path={route.path} />}
         </main>
       </div>
 
-      {/* Floating Picture-in-Picture Mini Video Widget when meeting is active in background */}
-      {activeMeeting && activeTab !== 'meetings' && (
+      {/* Global PiP Meeting Widget when user browses away from /app/meetings */}
+      {activeMeeting && route.page !== 'meetings' && (
         <FloatingMeetingWidget
           meeting={activeMeeting}
-          currentUser={currentUser}
-          onExpand={() => setActiveTab('meetings')}
-          onLeave={() => setActiveMeeting(null)}
-        />
-      )}
-
-      {/* Drawers and Modals */}
-      {selectedIssue && (
-        <IssueDetailDrawer
-          issueId={selectedIssue.id}
-          allIssues={issues}
-          currentRole={currentRole}
-          onClose={() => setSelectedIssue(null)}
-          onRefresh={refreshIssues}
-        />
-      )}
-
-      {createIssueOpen && (
-        <CreateIssueModal
-          projectId={selectedProjectId}
-          onClose={() => setCreateIssueOpen(false)}
-          onCreated={refreshIssues}
-        />
-      )}
-
-      {createChannelOpen && (
-        <CreateChannelModal
-          projects={projects}
-          onClose={() => setCreateChannelOpen(false)}
-          onCreated={(newChan) => {
-            loadTenantData();
-            setSelectedChannelId(newChan.id);
-            setActiveTab('channels');
+          currentUser={user}
+          onExpand={() => navigate('/app/meetings')}
+          onLeave={async () => {
+            try {
+              await api.meetings.leave(activeMeeting.id);
+            } catch {}
+            setActiveMeeting(null);
           }}
         />
       )}
 
+      {/* Global Modals & Drawers */}
+      <AssignTaskModal
+        open={assignModalOpen}
+        onClose={() => setAssignModalOpen(false)}
+        projects={projects}
+        defaultProjectId={assignDefaultProjectId}
+        onAssigned={() => {
+          hydrateWorkspaceShell(role);
+          bumpRefresh();
+        }}
+      />
+
+      <CreateIssueModal
+        open={createIssueOpen}
+        onClose={() => setCreateIssueOpen(false)}
+        projects={projects}
+        defaultProjectId={createIssueProjectId}
+        onCreated={() => {
+          hydrateWorkspaceShell(role);
+          bumpRefresh();
+        }}
+      />
+
+      <CreateProjectModal
+        open={createProjectOpen}
+        onClose={() => setCreateProjectOpen(false)}
+        onCreated={async (p) => {
+          await hydrateWorkspaceShell(role);
+          navigate(`/app/projects/${p.id}/overview`);
+        }}
+      />
+
+      <CreateChannelModal
+        open={createChannelOpen}
+        onClose={() => setCreateChannelOpen(false)}
+        onCreated={(ch) => {
+          navigate(`/app/chat/${ch.id}`);
+        }}
+      />
+
+      <CreateDocumentModal
+        open={createDocOpen}
+        onClose={() => setCreateDocOpen(false)}
+        projects={projects}
+        onCreated={(doc) => {
+          navigate(`/app/docs/${doc.id}`);
+        }}
+      />
+
+      <IssueDetailDrawer
+        issue={drawerIssue}
+        onClose={() => setDrawerIssue(null)}
+        currentRole={role}
+        onUpdated={() => {
+          hydrateWorkspaceShell(role);
+          bumpRefresh();
+        }}
+      />
+
       <CommandPalette
-        isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        onSelectIssue={(issue) => {
-          setSelectedIssue(issue);
-          setActiveTab('agile');
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        projects={projects}
+        currentRole={role}
+        onOpenAssignTask={() => {
+          setAssignDefaultProjectId(activeProjectId);
+          setAssignModalOpen(true);
         }}
-        onSelectChannel={(channelId) => {
-          setSelectedChannelId(channelId);
-          setActiveTab('channels');
+        onOpenCreateIssue={() => {
+          setCreateIssueProjectId(activeProjectId);
+          setCreateIssueOpen(true);
         }}
-        onSelectDoc={(docId) => {
-          setActiveTab('knowledge');
-        }}
-        onSwitchTenant={handleSwitchTenant}
-        onOpenCreateIssue={() => setCreateIssueOpen(true)}
-        onOpenSecurity={() => setActiveTab('security')}
+        onOpenCreateDocument={() => setCreateDocOpen(true)}
       />
     </div>
   );
-}
+};

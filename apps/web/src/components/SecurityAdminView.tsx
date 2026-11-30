@@ -1,546 +1,634 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  CheckCircle2,
+  Copy,
+  Download,
+  FileSearch,
+  RefreshCw,
+  Settings,
+  Shield,
   ShieldAlert,
   ShieldCheck,
-  Play,
-  KeyRound,
-  Smartphone,
-  Lock,
+  Trash2,
+  UserPlus,
   Users,
-  CheckCircle2,
-  AlertTriangle,
-  RefreshCw,
-  Hash,
-  Activity,
-  Terminal,
 } from 'lucide-react';
+import { can, Permissions } from '@workspace/shared';
 import { api } from '../api.js';
+import {
+  Avatar,
+  Badge,
+  Button,
+  Card,
+  ConfirmationDialog,
+  DataTable,
+  DataTableColumn,
+  Drawer,
+  EmptyState,
+  Input,
+  Modal,
+  SearchInput,
+  Select,
+  Tabs,
+  useToast,
+} from './ui/index.js';
+import { PermissionDeniedState } from './shell/SystemStates.js';
+import { navigate } from '../router.js';
 
 interface SecurityAdminViewProps {
-  currentRole: string;
   currentUser: any;
-  currentTenant: any;
+  currentRole: string;
+  activeTab: 'members' | 'audit' | 'security' | 'settings';
+  onTenantUpdated?: () => Promise<void> | void;
 }
 
 export const SecurityAdminView: React.FC<SecurityAdminViewProps> = ({
-  currentRole,
   currentUser,
-  currentTenant,
+  currentRole,
+  activeTab,
+  onTenantUpdated,
 }) => {
-  const [activeTab, setActiveTab] = useState<'scan' | 'audit' | 'sessions' | 'mfa' | 'users'>('scan');
+  const { pushToast } = useToast();
+  const canAudit = can(currentRole, Permissions.AUDIT_READ);
+  const canManageUsers = can(currentRole, Permissions.USER_MANAGE);
+  const canSecurity = can(currentRole, Permissions.SECURITY_MANAGE);
+  const canSettings = can(currentRole, Permissions.TENANT_SETTINGS);
+  const hasAnyAdmin = canAudit || canManageUsers || canSecurity || canSettings;
 
-  // Penetration test state
-  const [scanRunning, setScanRunning] = useState(false);
-  const [scanResult, setScanResult] = useState<any | null>(null);
+  // Members state
+  const [members, setMembers] = useState<any[]>([]);
+  const [invitations, setInvitations] = useState<any[]>([]);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<'Member' | 'Admin' | 'Guest'>('Member');
+  const [lastInviteLink, setLastInviteLink] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<any | null>(null);
 
   // Audit state
   const [auditEvents, setAuditEvents] = useState<any[]>([]);
-  const [auditVerification, setAuditVerification] = useState<any | null>(null);
-  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditWindow, setAuditWindow] = useState<'all' | '24h' | '7d' | '30d'>('all');
+  const [auditVerify, setAuditVerify] = useState<any | null>(null);
+  const [inspectedEvent, setInspectedEvent] = useState<any | null>(null);
 
-  // Sessions state
-  const [sessions, setSessions] = useState<any[]>([]);
+  // Security scanner state
+  const [pentestReport, setPentestReport] = useState<any | null>(null);
+  const [runningPentest, setRunningPentest] = useState(false);
 
-  // MFA setup state
-  const [mfaData, setMfaData] = useState<any | null>(null);
-  const [mfaCode, setMfaCode] = useState('');
-  const [mfaRecoveryCodes, setMfaRecoveryCodes] = useState<string[] | null>(null);
+  // Settings state
+  const [tenantName, setTenantName] = useState('');
+  const [tenantSlug, setTenantSlug] = useState('');
+  const [tenantPlan, setTenantPlan] = useState('Enterprise');
+  const [savingTenant, setSavingTenant] = useState(false);
 
-  // Users state
-  const [users, setUsers] = useState<any[]>([]);
-
-  const fetchAuditData = async () => {
+  const loadTabData = useCallback(async () => {
+    if (!hasAnyAdmin) return;
     try {
-      setAuditLoading(true);
-      const [events, verify] = await Promise.all([
-        api.admin.getAuditEvents(),
-        api.admin.verifyAudit(),
-      ]);
-      setAuditEvents(events);
-      setAuditVerification(verify);
+      if (activeTab === 'members' && canManageUsers) {
+        const [u, inv] = await Promise.all([
+          api.admin.listUsers(),
+          api.admin.listInvitations().catch(() => []),
+        ]);
+        setMembers(u || []);
+        setInvitations(inv || []);
+      } else if (activeTab === 'audit' && canAudit) {
+        const [ev, ver] = await Promise.all([
+          api.admin.getAuditEvents({ q: auditSearch, window: auditWindow }),
+          api.admin.verifyAudit(),
+        ]);
+        setAuditEvents(ev || []);
+        setAuditVerify(ver);
+      } else if (activeTab === 'settings' && canSettings) {
+        const t = await api.admin.getTenant();
+        setTenantName(t.name || '');
+        setTenantSlug(t.slug || '');
+        setTenantPlan(t.plan || 'Enterprise');
+      }
     } catch (err: any) {
-      console.error('Audit fetch error:', err);
-    } finally {
-      setAuditLoading(false);
+      pushToast({ tone: 'error', title: 'Could not load admin data', message: err?.message });
     }
-  };
-
-  const fetchSessions = async () => {
-    try {
-      const data = await api.auth.getSessions();
-      setSessions(data);
-    } catch (err: any) {
-      console.error('Sessions fetch error:', err);
-    }
-  };
-
-  const fetchUsers = async () => {
-    try {
-      const data = await api.admin.listUsers();
-      setUsers(data);
-    } catch (err: any) {
-      console.error('Users fetch error:', err);
-    }
-  };
+  }, [hasAnyAdmin, activeTab, canManageUsers, canAudit, canSettings, auditSearch, auditWindow, pushToast]);
 
   useEffect(() => {
-    if (activeTab === 'audit') fetchAuditData();
-    if (activeTab === 'sessions') fetchSessions();
-    if (activeTab === 'users') fetchUsers();
-  }, [activeTab]);
+    loadTabData();
+  }, [loadTabData]);
 
-  const handleRunPenetrationTest = async () => {
-    setScanRunning(true);
-    setScanResult(null);
-    try {
-      const result = await api.admin.runPenetrationTest();
-      setScanResult(result);
-    } catch (err: any) {
-      alert(`Penetration scan failed: ${err.message}`);
-    } finally {
-      setScanRunning(false);
-    }
-  };
+  if (!hasAnyAdmin) {
+    return (
+      <PermissionDeniedState
+        title="Admin & Security Center restricted"
+        description="Only Organization Owners and Administrators can inspect audit hash chains, member governance, or isolation probes."
+      />
+    );
+  }
 
-  const handleRevokeSession = async (sessionId: string) => {
-    try {
-      await api.auth.revokeSession(sessionId);
-      alert('Session revoked immediately! Live connections for that device terminated.');
-      fetchSessions();
-    } catch (err: any) {
-      alert(`Revocation failed: ${err.message}`);
-    }
-  };
-
-  const handleSetupMfa = async () => {
-    try {
-      const res = await api.auth.setupMfa();
-      setMfaData(res);
-      setMfaRecoveryCodes(null);
-    } catch (err: any) {
-      alert(`MFA setup failed: ${err.message}`);
-    }
-  };
-
-  const handleVerifyMfa = async (e: React.FormEvent) => {
+  const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mfaCode || mfaCode.length !== 6) return;
     try {
-      const res = await api.auth.enableMfa(mfaCode);
-      setMfaRecoveryCodes(res.recoveryCodes);
-      setMfaData(null);
-      alert('TOTP Multi-Factor Authentication successfully enabled!');
+      const res = await api.admin.inviteUser({ email: inviteEmail.trim(), role: inviteRole });
+      setLastInviteLink(res.invitation?.inviteLink || null);
+      setInviteEmail('');
+      await loadTabData();
+      pushToast({ tone: 'success', title: 'Invitation issued', message: res.invitation?.email });
     } catch (err: any) {
-      alert(`MFA verification failed: ${err.message}`);
+      pushToast({ tone: 'error', title: 'Invite failed', message: err?.message });
     }
   };
 
-  const handleUpdateRole = async (userId: string, newRole: string) => {
+  const handleRoleChange = async (userId: string, role: string) => {
     try {
-      await api.admin.updateRole(userId, newRole);
-      alert(`Role updated to ${newRole}`);
-      fetchUsers();
+      await api.admin.updateRole(userId, role);
+      await loadTabData();
+      pushToast({ tone: 'success', title: 'Role updated', message: `Assigned role ${role}` });
     } catch (err: any) {
-      alert(`Role assignment failed: ${err.message}`);
+      pushToast({ tone: 'error', title: 'Role update failed', message: err?.message });
     }
   };
+
+  const handleToggleUserStatus = async (u: any) => {
+    try {
+      await api.admin.updateUserStatus(u.id, !u.isActive);
+      await loadTabData();
+      pushToast({
+        tone: 'info',
+        title: u.isActive ? 'Member suspended' : 'Member reactivated',
+        message: u.email,
+      });
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Status update failed', message: err?.message });
+    }
+  };
+
+  const handleRemoveUser = async () => {
+    if (!removeTarget) return;
+    try {
+      await api.admin.removeUser(removeTarget.id);
+      setRemoveTarget(null);
+      await loadTabData();
+      pushToast({ tone: 'info', title: 'Member removed' });
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Remove failed', message: err?.message });
+    }
+  };
+
+  const handleExportCsv = async () => {
+    try {
+      const token = localStorage.getItem('auth_token');
+      const res = await fetch(api.admin.exportAuditCsvUrl({ q: auditSearch, window: auditWindow }), {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Export failed');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'anix-audit-ledger.csv';
+      a.click();
+      URL.revokeObjectURL(url);
+      pushToast({ tone: 'success', title: 'Audit CSV downloaded' });
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Export failed', message: err?.message });
+    }
+  };
+
+  const handleRunPentest = async () => {
+    setRunningPentest(true);
+    try {
+      const report = await api.admin.runPenetrationTest();
+      setPentestReport(report);
+      pushToast({ tone: 'success', title: 'Isolation probe suite completed' });
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Probe execution failed', message: err?.message });
+    } finally {
+      setRunningPentest(false);
+    }
+  };
+
+  const handleSaveTenant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingTenant(true);
+    try {
+      await api.admin.updateTenant({ name: tenantName.trim(), slug: tenantSlug.trim() });
+      await onTenantUpdated?.();
+      pushToast({ tone: 'success', title: 'Organization settings updated' });
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Update failed', message: err?.message });
+    } finally {
+      setSavingTenant(false);
+    }
+  };
+
+  const auditColumns: DataTableColumn<any>[] = [
+    {
+      key: 'action',
+      header: 'Action',
+      render: (e) => <Badge tone="blue">{e.action}</Badge>,
+    },
+    {
+      key: 'actor',
+      header: 'Actor',
+      render: (e) => <span className="text-xs font-medium text-[var(--text-primary)]">{e.actor_email || 'system'}</span>,
+    },
+    {
+      key: 'resource',
+      header: 'Resource',
+      render: (e) => (
+        <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+          {e.resource_type}:{(e.resource_id || '').slice(0, 8)}
+        </span>
+      ),
+    },
+    {
+      key: 'hash',
+      header: 'Event Hash',
+      render: (e) => <span className="font-mono text-[11px] text-[#22C6D8]">{(e.event_hash || '').slice(0, 14)}…</span>,
+    },
+    {
+      key: 'time',
+      header: 'Timestamp',
+      render: (e) => <span className="text-[11px] text-[var(--text-muted)]">{new Date(e.created_at).toLocaleString()}</span>,
+    },
+  ];
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-[#0B0F17] overflow-hidden">
-      {/* Security Center Header */}
-      <div className="p-6 border-b border-white/10 bg-[#0E131F]/80 backdrop-blur-md">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 via-indigo-500 to-emerald-400 flex items-center justify-center shadow-lg shadow-indigo-600/30">
-              <ShieldCheck className="w-5 h-5 text-white" />
-            </div>
-            <div>
-              <h1 className="text-base font-bold text-white tracking-tight flex items-center gap-2">
-                <span className="font-anix anix-gradient-text">ANIX</span> High-Assurance Security & Compliance Center
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold uppercase tracking-wider">
-                  ASVS Level 2
-                </span>
-              </h1>
-              <p className="text-xs text-slate-400 mt-0.5">
-                PostgreSQL Row-Level Security, Tamper-Evident SHA-256 Audit Trail & Cross-Tenant Isolation
-              </p>
-            </div>
-          </div>
-
-          {/* Sub Navigation */}
-          <div className="flex items-center gap-1.5 p-1 rounded-xl bg-white/[0.04] border border-white/10">
-            <button
-              onClick={() => setActiveTab('scan')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                activeTab === 'scan' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Penetration Test
-            </button>
-            <button
-              onClick={() => setActiveTab('audit')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                activeTab === 'audit' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Tamper-Evident Audit
-            </button>
-            <button
-              onClick={() => setActiveTab('sessions')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                activeTab === 'sessions' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Active Sessions
-            </button>
-            <button
-              onClick={() => setActiveTab('mfa')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                activeTab === 'mfa' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              TOTP MFA
-            </button>
-            <button
-              onClick={() => setActiveTab('users')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                activeTab === 'users' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              User Directory
-            </button>
-          </div>
+    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-[var(--text-primary)] tracking-tight">Admin & Security Governance</h1>
+          <p className="text-xs text-[var(--text-muted)]">
+            Tenant-scoped access management, SHA-256 tamper-evident ledger verification, and cross-tenant isolation probes.
+          </p>
         </div>
+        <Button variant="secondary" size="sm" onClick={loadTabData} leftIcon={<RefreshCw className="w-3.5 h-3.5" />}>
+          Sync
+        </Button>
       </div>
 
-      {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto p-6 max-w-5xl mx-auto w-full">
-        {/* TAB 1: LIVE CROSS-TENANT PENETRATION TEST RUNNER */}
-        {activeTab === 'scan' && (
-          <div className="space-y-6">
-            <div className="glass-panel p-6 rounded-2xl border border-indigo-500/30 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Terminal className="w-4 h-4 text-indigo-400" />
-                    Automated Adversarial Cross-Tenant Penetration Scanner
-                  </h3>
-                  <p className="text-xs text-slate-300 mt-1">
-                    Directly executes adversarial penetration probes against the API and data layer to verify that Tenant A cannot access, query, or mutate Tenant B records by ID guessing or direct endpoint access.
-                  </p>
-                </div>
+      <Tabs
+        activeId={activeTab}
+        onChange={(id) => navigate(`/app/admin/${id}`)}
+        items={[
+          ...(canManageUsers ? [{ id: 'members', label: 'Members', icon: <Users className="w-3.5 h-3.5" /> }] : []),
+          ...(canAudit ? [{ id: 'audit', label: 'Audit Ledger', icon: <FileSearch className="w-3.5 h-3.5" /> }] : []),
+          ...(canSecurity ? [{ id: 'security', label: 'Security Scanner', icon: <Shield className="w-3.5 h-3.5" /> }] : []),
+          ...(canSettings ? [{ id: 'settings', label: 'Workspace Settings', icon: <Settings className="w-3.5 h-3.5" /> }] : []),
+        ]}
+      />
 
-                <button
-                  onClick={handleRunPenetrationTest}
-                  disabled={scanRunning}
-                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-xs font-bold text-white shadow-lg shadow-indigo-600/30 disabled:opacity-50 flex items-center gap-2 transition"
-                >
-                  <Play className={`w-3.5 h-3.5 ${scanRunning ? 'animate-spin' : 'fill-white'}`} />
-                  <span>{scanRunning ? 'Executing Probes...' : 'Run Security Scan'}</span>
-                </button>
-              </div>
+      {/* MEMBERS TAB */}
+      {activeTab === 'members' && canManageUsers && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">Directory ({members.length} members)</h2>
+            {can(currentRole, Permissions.USER_INVITE) && (
+              <Button variant="primary" size="sm" onClick={() => setInviteOpen(true)} leftIcon={<UserPlus className="w-3.5 h-3.5" />}>
+                Invite Member
+              </Button>
+            )}
+          </div>
 
-              {scanResult && (
-                <div className="mt-4 space-y-4 pt-4 border-t border-white/10">
-                  <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
-                      <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-                      <div>
-                        <span className="text-xs font-bold text-emerald-300">{scanResult.summary}</span>
-                        <p className="text-[11px] text-emerald-400/80">
-                          Tested tenant: {scanResult.testedTenant} against adversary: {scanResult.targetAdversaryTenant}
-                        </p>
-                      </div>
+          <DataTable
+            getRowKey={(m) => m.id}
+            rows={members}
+            columns={[
+              {
+                key: 'user',
+                header: 'Member',
+                render: (m) => (
+                  <div className="flex items-center gap-2.5">
+                    <Avatar name={m.full_name} size="sm" />
+                    <div>
+                      <div className="text-xs font-semibold text-[var(--text-primary)]">{m.full_name}</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">{m.email}</div>
                     </div>
-                    <span className="text-[11px] font-mono text-emerald-400 font-bold px-2 py-0.5 rounded bg-emerald-500/20">
-                      100% ISOLATION
+                  </div>
+                ),
+              },
+              {
+                key: 'role',
+                header: 'Role',
+                render: (m) =>
+                  can(currentRole, Permissions.ROLE_ASSIGN) && m.id !== currentUser?.id ? (
+                    <select
+                      aria-label={`Role for ${m.email}`}
+                      value={m.role}
+                      onChange={(e) => handleRoleChange(m.id, e.target.value)}
+                      className="h-7 px-2 rounded border border-[var(--border-strong)] bg-[var(--surface-2)] text-xs"
+                    >
+                      <option value="Owner" disabled={currentRole !== 'Owner'}>Owner</option>
+                      <option value="Admin">Admin</option>
+                      <option value="Member">Member</option>
+                      <option value="Guest">Guest</option>
+                    </select>
+                  ) : (
+                    <Badge tone="blue">{m.role}</Badge>
+                  ),
+              },
+              {
+                key: 'mfa',
+                header: '2FA',
+                render: (m) => (
+                  <Badge tone={m.mfaEnabled ? 'success' : 'neutral'}>{m.mfaEnabled ? 'Protected' : 'Off'}</Badge>
+                ),
+              },
+              {
+                key: 'status',
+                header: 'Status',
+                render: (m) => (
+                  <Badge tone={m.isActive ? 'success' : 'danger'}>{m.isActive ? 'Active' : 'Suspended'}</Badge>
+                ),
+              },
+              {
+                key: 'actions',
+                header: 'Actions',
+                render: (m) =>
+                  m.id === currentUser?.id ? (
+                    <span className="text-[11px] text-[var(--text-muted)]">You</span>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <Button variant="secondary" size="xs" onClick={() => handleToggleUserStatus(m)}>
+                        {m.isActive ? 'Suspend' : 'Reactivate'}
+                      </Button>
+                      <Button variant="danger" size="xs" onClick={() => setRemoveTarget(m)} aria-label={`Remove ${m.email}`}>
+                        <Trash2 className="w-3 h-3" />
+                      </Button>
+                    </div>
+                  ),
+              },
+            ]}
+          />
+
+          {invitations.length > 0 && (
+            <Card padding="md" className="space-y-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                Pending Invitations ({invitations.length})
+              </h3>
+              <div className="space-y-1.5">
+                {invitations.map((inv) => (
+                  <div key={inv.id} className="flex items-center justify-between text-xs rounded-lg border border-[var(--border)] bg-[var(--surface-2)] px-3 py-2">
+                    <span>
+                      <strong>{inv.email}</strong> • {inv.role}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      Expires {new Date(inv.expires_at).toLocaleDateString()}
                     </span>
                   </div>
-
-                  <div className="space-y-2.5">
-                    {scanResult.tests?.map((t: any, idx: number) => (
-                      <div
-                        key={idx}
-                        className="p-3.5 rounded-xl bg-white/[0.03] border border-white/5 space-y-1.5 text-xs"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-bold text-slate-200">{t.testName}</span>
-                          <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-mono font-bold text-[10px]">
-                            {t.status}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 font-mono">{t.attackVector}</p>
-                        <div className="flex items-center justify-between text-[11px] text-slate-300 pt-1 border-t border-white/5">
-                          <span><strong>Expected:</strong> {t.expected}</span>
-                          <span className="text-emerald-400"><strong>Actual:</strong> {t.actual}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* TAB 2: TAMPER-EVIDENT AUDIT TRAIL & SHA-256 INTEGRITY */}
-        {activeTab === 'audit' && (
-          <div className="space-y-6">
-            {/* Integrity Verification Card */}
-            {auditVerification && (
-              <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-950/40 via-emerald-900/20 to-transparent border border-emerald-500/40 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                    <CheckCircle2 className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-white flex items-center gap-2">
-                      Cryptographic Chain Integrity:
-                      <span className="text-emerald-400 font-mono uppercase">{auditVerification.status}</span>
-                    </h4>
-                    <p className="text-[11px] text-slate-400 mt-0.5">
-                      All {auditVerification.count} audit events cryptographically chained with SHA-256. Zero tampering detected.
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  onClick={fetchAuditData}
-                  disabled={auditLoading}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
-                  <span>Re-Verify Chain</span>
-                </button>
+                ))}
               </div>
-            )}
+            </Card>
+          )}
+        </div>
+      )}
 
-            {/* Audit Log Table */}
-            <div className="glass-panel rounded-2xl border border-white/10 overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                  Append-Only Audit Event History
-                </h3>
-                <span className="text-xs text-slate-500">{auditEvents.length} records</span>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-white/[0.02] text-slate-400 uppercase text-[10px] font-semibold border-b border-white/5">
-                    <tr>
-                      <th className="px-4 py-2.5">Timestamp</th>
-                      <th className="px-4 py-2.5">Actor</th>
-                      <th className="px-4 py-2.5">Action</th>
-                      <th className="px-4 py-2.5">Resource</th>
-                      <th className="px-4 py-2.5">SHA-256 Event Hash</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/5 text-slate-300">
-                    {auditEvents.map((evt) => (
-                      <tr key={evt.id} className="hover:bg-white/[0.02] transition">
-                        <td className="px-4 py-2.5 whitespace-nowrap text-slate-400 text-[11px]">
-                          {new Date(evt.created_at).toLocaleString()}
-                        </td>
-                        <td className="px-4 py-2.5 font-medium text-white">{evt.actor_email}</td>
-                        <td className="px-4 py-2.5">
-                          <span className="px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 font-mono text-[10px] font-bold">
-                            {evt.action}
-                          </span>
-                        </td>
-                        <td className="px-4 py-2.5 text-slate-400">{evt.resource_type}</td>
-                        <td className="px-4 py-2.5 font-mono text-[10px] text-slate-500 truncate max-w-[140px]" title={evt.event_hash}>
-                          {evt.event_hash.substring(0, 16)}...
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 3: ACTIVE SESSIONS & DEVICE REVOCATION */}
-        {activeTab === 'sessions' && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-sm font-bold text-white">Active Server-Side Sessions</h3>
-              <span className="text-xs text-slate-400">Instantly revocable</span>
-            </div>
-
-            <div className="space-y-3">
-              {sessions.map((s) => (
-                <div
-                  key={s.id}
-                  className="glass-panel p-4 rounded-xl flex items-center justify-between border border-white/10"
-                >
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-lg bg-indigo-600/20 flex items-center justify-center text-indigo-400">
-                      <Smartphone className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-white">{s.device_label}</span>
-                        {s.isCurrent && (
-                          <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 text-[10px] font-bold">
-                            Current Device
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        IP: {s.ip_address} • Last Active: {new Date(s.last_seen_at).toLocaleTimeString()}
-                      </p>
-                    </div>
-                  </div>
-
-                  {!s.isCurrent && (
-                    <button
-                      onClick={() => handleRevokeSession(s.id)}
-                      className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-semibold border border-rose-500/30 transition"
-                    >
-                      Revoke Device
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* TAB 4: TOTP MULTI-FACTOR AUTHENTICATION */}
-        {activeTab === 'mfa' && (
-          <div className="glass-panel p-6 rounded-2xl border border-white/10 space-y-5 max-w-lg mx-auto">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-500/20 flex items-center justify-center text-emerald-400">
-                <KeyRound className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-white">TOTP Multi-Factor Authentication</h3>
-                <p className="text-xs text-slate-400 mt-0.5">RFC 6238 Compliant Authenticator App Integration</p>
-              </div>
-            </div>
-
-            {!mfaData && !mfaRecoveryCodes && (
-              <div className="space-y-4">
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  Protect your workspace account using Google Authenticator, Authy, or Apple Keychain.
-                </p>
-                <button
-                  onClick={handleSetupMfa}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-xs font-bold text-white transition"
-                >
-                  Configure TOTP Authenticator
-                </button>
-              </div>
-            )}
-
-            {mfaData && (
-              <form onSubmit={handleVerifyMfa} className="space-y-4 pt-2">
-                <div className="flex flex-col items-center p-4 bg-white rounded-xl">
-                  <img src={mfaData.qrCode} alt="TOTP QR Code" className="w-48 h-48" />
-                  <span className="text-[10px] text-slate-700 font-mono mt-2 font-bold select-all">
-                    Key: {mfaData.secret}
+      {/* AUDIT LEDGER TAB */}
+      {activeTab === 'audit' && canAudit && (
+        <div className="space-y-4">
+          {auditVerify && (
+            <Card
+              padding="sm"
+              className={`flex flex-wrap items-center justify-between gap-3 ${
+                auditVerify.isValid ? 'border-[#17A879]/40 bg-[#17A879]/10' : 'border-[#D95870]/40 bg-[#D95870]/10'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 text-xs">
+                {auditVerify.isValid ? (
+                  <ShieldCheck className="w-4 h-4 text-[#26C690]" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 text-[#D95870]" />
+                )}
+                <div>
+                  <strong className="text-[var(--text-primary)]">{auditVerify.status}</strong>
+                  <span className="text-[var(--text-secondary)] ml-2">
+                    Verified {auditVerify.checkedCount} chained SHA-256 ledger event(s).
                   </span>
                 </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">
-                    Enter 6-Digit Verification Code
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={6}
-                    placeholder="000000"
-                    value={mfaCode}
-                    onChange={(e) => setMfaCode(e.target.value)}
-                    className="w-full text-center tracking-widest text-lg font-mono font-bold bg-white/[0.04] border border-white/10 rounded-lg py-2 text-white focus:outline-none focus:border-indigo-500"
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={mfaCode.length !== 6}
-                  className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-bold text-white transition"
-                >
-                  Verify and Enable MFA
-                </button>
-              </form>
-            )}
-
-            {mfaRecoveryCodes && (
-              <div className="space-y-3 p-4 rounded-xl bg-emerald-950/40 border border-emerald-500/30">
-                <h4 className="text-xs font-bold text-emerald-300">Single-Use Recovery Codes</h4>
-                <p className="text-[11px] text-slate-300">
-                  Save these codes safely. If you lose access to your device, each code can be used once to sign in.
-                </p>
-                <div className="grid grid-cols-2 gap-2 font-mono text-xs text-white bg-slate-950/60 p-3 rounded-lg border border-white/10">
-                  {mfaRecoveryCodes.map((c, i) => (
-                    <div key={i}>{c}</div>
-                  ))}
-                </div>
               </div>
-            )}
+              <Button variant="secondary" size="xs" onClick={handleExportCsv} leftIcon={<Download className="w-3.5 h-3.5" />}>
+                Export CSV
+              </Button>
+            </Card>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <div className="sm:col-span-8">
+              <SearchInput
+                value={auditSearch}
+                onChange={(e) => setAuditSearch(e.target.value)}
+                onClear={() => setAuditSearch('')}
+                placeholder="Filter audit ledger by actor, action, resource ID, or payload…"
+              />
+            </div>
+            <div className="sm:col-span-4">
+              <Select
+                aria-label="Time filter"
+                value={auditWindow}
+                onChange={(e) => setAuditWindow(e.target.value as any)}
+                options={[
+                  { value: 'all', label: 'All events' },
+                  { value: '24h', label: 'Last 24 hours' },
+                  { value: '7d', label: 'Last 7 days' },
+                  { value: '30d', label: 'Last 30 days' },
+                ]}
+              />
+            </div>
           </div>
-        )}
 
-        {/* TAB 5: USER DIRECTORY & ROLE ASSIGNMENT */}
-        {activeTab === 'users' && (
-          <div className="space-y-4">
-            <h3 className="text-sm font-bold text-white mb-2">Workspace User Directory & RBAC Roles</h3>
+          <DataTable
+            columns={auditColumns}
+            rows={auditEvents}
+            getRowKey={(e) => e.id}
+            onRowClick={(e) => setInspectedEvent(e)}
+            emptyState={<EmptyState title="No audit events found" description="Try broadening your search or time range." />}
+          />
+        </div>
+      )}
 
-            <div className="glass-panel rounded-2xl border border-white/10 overflow-hidden">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-white/[0.02] text-slate-400 uppercase text-[10px] font-semibold border-b border-white/5">
-                  <tr>
-                    <th className="px-4 py-2.5">User</th>
-                    <th className="px-4 py-2.5">Email</th>
-                    <th className="px-4 py-2.5">Active Role</th>
-                    <th className="px-4 py-2.5">MFA Status</th>
-                    <th className="px-4 py-2.5">Change Role</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/5 text-slate-300">
-                  {users.map((u) => (
-                    <tr key={u.id} className="hover:bg-white/[0.02] transition">
-                      <td className="px-4 py-2.5 font-medium text-white flex items-center gap-2">
-                        <span>{u.avatar_url || '👤'}</span>
-                        <span>{u.full_name}</span>
-                      </td>
-                      <td className="px-4 py-2.5 text-slate-400">{u.email}</td>
-                      <td className="px-4 py-2.5">
-                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold text-[10px]">
-                          {u.role}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        {u.mfa_enabled ? (
-                          <span className="text-emerald-400 font-semibold text-[10px]">Active (TOTP)</span>
-                        ) : (
-                          <span className="text-slate-500 text-[10px]">Disabled</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        {currentRole === 'Owner' && (
-                          <select
-                            value={u.role}
-                            onChange={(e) => handleUpdateRole(u.id, e.target.value)}
-                            className="bg-white/[0.06] border border-white/10 rounded px-2 py-1 text-[11px] text-white focus:outline-none"
-                          >
-                            <option value="Owner">Owner</option>
-                            <option value="Admin">Admin</option>
-                            <option value="Member">Member</option>
-                            <option value="Guest">Guest</option>
-                          </select>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+      {/* SECURITY SCANNER TAB */}
+      {activeTab === 'security' && canSecurity && (
+        <div className="space-y-4">
+          <Card padding="md" className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-sm font-bold text-[var(--text-primary)]">Cross-Tenant Isolation & Session Security Probes</h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Executes live multi-tenant boundary, membership injection, document scoping, and revoked-session checks against active server guards.
+              </p>
+            </div>
+            <Button variant="primary" size="sm" loading={runningPentest} onClick={handleRunPentest} leftIcon={<Shield className="w-3.5 h-3.5" />}>
+              Run Isolation Probes
+            </Button>
+          </Card>
+
+          {pentestReport && (
+            <div className="space-y-3">
+              <Card padding="sm" className="flex flex-wrap items-center justify-between gap-3 border-[#17A879]/40 bg-[#17A879]/10">
+                <div className="flex items-center gap-2 text-xs">
+                  <CheckCircle2 className="w-4 h-4 text-[#26C690]" />
+                  <strong className="text-[var(--text-primary)]">{pentestReport.summary}</strong>
+                  <Badge tone="neutral">
+                    SQL Driver: {pentestReport.postgresRlsRuntime?.driver || 'sqlite-tenant-dal'}
+                  </Badge>
+                </div>
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  Target adversary: {pentestReport.targetAdversaryTenant}
+                </span>
+              </Card>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(pentestReport.tests || []).map((t: any) => (
+                  <Card key={t.testName} padding="sm" className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[var(--text-primary)]">{t.testName}</span>
+                      <Badge tone={t.status === 'PASS' ? 'success' : 'danger'}>{t.status}</Badge>
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">{t.attackVector}</p>
+                    <p className="text-[11px] text-[var(--text-secondary)]">
+                      Result: <strong>{t.actual}</strong> — {t.evidence}
+                    </p>
+                  </Card>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SETTINGS TAB */}
+      {activeTab === 'settings' && canSettings && (
+        <Card padding="md" className="max-w-xl space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">Workspace Organization Settings</h2>
+            <Badge tone="violet">{tenantPlan}</Badge>
+          </div>
+          <form onSubmit={handleSaveTenant} className="space-y-3.5">
+            <Input label="Workspace name" required value={tenantName} onChange={(e) => setTenantName(e.target.value)} />
+            <Input
+              label="Workspace slug"
+              required
+              value={tenantSlug}
+              onChange={(e) => setTenantSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'))}
+              hint="Lowercase alphanumeric & dashes"
+            />
+            <div className="flex justify-end">
+              <Button type="submit" variant="primary" size="sm" loading={savingTenant}>
+                Save organization settings
+              </Button>
+            </div>
+          </form>
+        </Card>
+      )}
+
+      {/* Hash Inspection Drawer */}
+      <Drawer
+        open={Boolean(inspectedEvent)}
+        onClose={() => setInspectedEvent(null)}
+        title="Cryptographic Audit Event"
+        subtitle={inspectedEvent?.action}
+      >
+        {inspectedEvent && (
+          <div className="p-5 space-y-4 text-xs">
+            <div className="space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">Previous Block Hash (`prev_hash`)</div>
+              <div className="font-mono break-all rounded-lg bg-[var(--surface-2)] border border-[var(--border)] p-2.5 text-[var(--text-secondary)]">
+                {inspectedEvent.prev_hash}
+              </div>
+            </div>
+            <div className="space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">SHA-256 Event Hash (`event_hash`)</div>
+              <div className="font-mono break-all rounded-lg bg-[var(--surface-2)] border border-[#4F7CFF]/40 p-2.5 text-[#7EA3FF]">
+                {inspectedEvent.event_hash}
+              </div>
+            </div>
+            <div className="space-y-1">
+              <div className="text-[11px] text-[var(--text-muted)]">Metadata & Payload</div>
+              <pre className="rounded-lg bg-[#090E18] border border-[var(--border)] p-3 font-mono text-[11px] text-[#E2E8F0] overflow-x-auto">
+                {JSON.stringify(
+                  {
+                    actor: inspectedEvent.actor_email,
+                    resourceType: inspectedEvent.resource_type,
+                    resourceId: inspectedEvent.resource_id,
+                    ipAddress: inspectedEvent.ip_address,
+                    details: inspectedEvent.details,
+                    createdAt: inspectedEvent.created_at,
+                  },
+                  null,
+                  2
+                )}
+              </pre>
             </div>
           </div>
         )}
-      </div>
+      </Drawer>
+
+      {/* Invite Member Modal */}
+      <Modal
+        open={inviteOpen}
+        onClose={() => {
+          setInviteOpen(false);
+          setLastInviteLink(null);
+        }}
+        title="Invite Workspace Member"
+        size="md"
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" size="sm" onClick={() => setInviteOpen(false)}>
+              Close
+            </Button>
+            <Button type="submit" form="invite-member-form" variant="primary" size="sm">
+              Generate invite
+            </Button>
+          </div>
+        }
+      >
+        <form id="invite-member-form" onSubmit={handleInvite} className="space-y-3.5">
+          <Input
+            label="Work email"
+            type="email"
+            required
+            placeholder="teammate@company.com"
+            value={inviteEmail}
+            onChange={(e) => setInviteEmail(e.target.value)}
+            autoFocus
+          />
+          <Select
+            label="Workspace role"
+            value={inviteRole}
+            onChange={(e) => setInviteRole(e.target.value as any)}
+            options={[
+              { value: 'Member', label: 'Member (Projects, Tasks, Chat, Docs, Meetings)' },
+              { value: 'Admin', label: 'Admin (+ User Governance, Audit & Security)' },
+              { value: 'Guest', label: 'Guest (Read-only & Chat Participation)' },
+            ]}
+          />
+          {lastInviteLink && (
+            <div className="rounded-xl border border-[#17A879]/40 bg-[#17A879]/10 p-3 space-y-2 text-xs">
+              <div className="font-semibold text-[#26C690]">Invitation link created:</div>
+              <div className="font-mono break-all text-[var(--text-primary)]">{lastInviteLink}</div>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  navigator.clipboard?.writeText(`${window.location.origin}${lastInviteLink}`).catch(() => {});
+                  pushToast({ tone: 'info', title: 'Invite URL copied' });
+                }}
+                leftIcon={<Copy className="w-3 h-3" />}
+              >
+                Copy link
+              </Button>
+            </div>
+          )}
+        </form>
+      </Modal>
+
+      <ConfirmationDialog
+        open={Boolean(removeTarget)}
+        onClose={() => setRemoveTarget(null)}
+        onConfirm={handleRemoveUser}
+        title="Remove member from workspace?"
+        targetName={removeTarget?.email}
+        description="Removes this member's access and immediately terminates their active workspace sessions."
+        confirmLabel="Remove member"
+      />
     </div>
   );
 };

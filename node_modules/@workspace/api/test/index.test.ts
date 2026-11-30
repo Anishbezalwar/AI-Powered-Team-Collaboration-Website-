@@ -98,6 +98,7 @@ async function runTests() {
     // Owner has all permissions
     assert.strictEqual(can('Owner', Permissions.AUDIT_READ), true);
     assert.strictEqual(can('Owner', Permissions.PROJECT_CREATE), true);
+    assert.strictEqual(can('Owner', Permissions.ISSUE_ASSIGN), true);
 
     // Admin has management permissions
     assert.strictEqual(can('Admin', Permissions.AUDIT_READ), true);

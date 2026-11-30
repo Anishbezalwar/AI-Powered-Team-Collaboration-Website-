@@ -2,31 +2,55 @@ import { Router, Response } from 'express';
 import crypto from 'node:crypto';
 import { rawDb, db } from '../db/index.js';
 import { AuthenticatedRequest, requireAuth, requirePermission } from '../middleware/auth.js';
-import { Permissions, CreateChannelSchema, SendMessageSchema, ConvertMessageToIssueSchema } from '@workspace/shared';
-import { broadcastToChannel, broadcastTenantEvent } from '../realtime/gateway.js';
+import { Permissions, CreateChannelSchema, SendMessageSchema, EditMessageSchema, ConvertMessageToIssueSchema, can } from '@workspace/shared';
+import { broadcastToChannel, broadcastTenantEvent, broadcastUserEvent } from '../realtime/gateway.js';
 
 export const channelsRouter = Router();
 
 channelsRouter.use(requireAuth);
 
 /**
+ * GET /api/v1/channels/colleagues
+ * Accessible to any authenticated workspace member for starting DMs or @mentions.
+ */
+channelsRouter.get('/colleagues', requirePermission(Permissions.CHANNEL_READ), (req: AuthenticatedRequest, res: Response) => {
+  const colleagues = rawDb.prepare(`
+    SELECT u.id, u.full_name, u.email, u.avatar_url, m.role
+    FROM memberships m
+    JOIN users u ON u.id = m.user_id
+    WHERE m.tenant_id = ? AND u.is_active = 1 AND m.is_active = 1
+    ORDER BY u.full_name ASC
+  `).all(req.tenantId!);
+
+  return res.json(colleagues);
+});
+
+/**
  * GET /api/v1/channels
- * Returns public channels and only private channels/DMs the user belongs to.
  */
 channelsRouter.get('/', requirePermission(Permissions.CHANNEL_READ), (req: AuthenticatedRequest, res: Response) => {
   const channels = rawDb.prepare(`
     SELECT c.*,
-           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id) as message_count,
-           (SELECT u.full_name FROM users u WHERE u.id = c.dm_user_id) as dm_user_name
+           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.parent_id IS NULL) as message_count,
+           (SELECT u.full_name FROM users u WHERE u.id = c.dm_user_id) as dm_user_name,
+           (
+             SELECT COUNT(*) FROM messages m
+             WHERE m.channel_id = c.id
+               AND m.sender_id != ?
+               AND m.created_at > COALESCE(
+                 (SELECT cr.last_read_at FROM channel_reads cr WHERE cr.channel_id = c.id AND cr.user_id = ?),
+                 '1970-01-01T00:00:00.000Z'
+               )
+           ) as unread_count
     FROM channels c
     WHERE c.tenant_id = ?
       AND (
-        c.is_private = 0 
+        c.is_private = 0
         OR EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.user_id = ?)
         OR ? IN ('Owner', 'Admin')
       )
     ORDER BY c.is_dm ASC, c.created_at ASC
-  `).all(req.tenantId!, req.user!.id, req.role!) as any[];
+  `).all(req.user!.id, req.user!.id, req.tenantId!, req.user!.id, req.role!) as any[];
 
   return res.json(channels.map((c) => ({
     ...c,
@@ -34,7 +58,25 @@ channelsRouter.get('/', requirePermission(Permissions.CHANNEL_READ), (req: Authe
     isDm: Boolean(c.is_dm),
     dmUserId: c.dm_user_id,
     dmUserName: c.dm_user_name,
+    unreadCount: Number(c.unread_count || 0),
   })));
+});
+
+/**
+ * POST /api/v1/channels/:id/read
+ */
+channelsRouter.post('/:id/read', requirePermission(Permissions.CHANNEL_READ), (req: AuthenticatedRequest, res: Response) => {
+  const channel = rawDb.prepare('SELECT id FROM channels WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!);
+  if (!channel) return res.status(404).json({ error: 'Channel not found' });
+
+  const now = new Date().toISOString();
+  rawDb.prepare(`
+    INSERT INTO channel_reads (id, tenant_id, channel_id, user_id, last_read_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(channel_id, user_id) DO UPDATE SET last_read_at = excluded.last_read_at
+  `).run(crypto.randomUUID(), req.tenantId!, req.params.id, req.user!.id, now);
+
+  return res.json({ channelId: req.params.id, lastReadAt: now });
 });
 
 /**
@@ -48,7 +90,6 @@ channelsRouter.post('/', requirePermission(Permissions.CHANNEL_CREATE), (req: Au
 
   const { name, topic, isPrivate, projectId } = parse.data;
 
-  // Check unique name in tenant
   const existing = rawDb.prepare('SELECT id FROM channels WHERE tenant_id = ? AND name = ?').get(req.tenantId!, name.toLowerCase());
   if (existing) {
     return res.status(400).json({ error: `Channel '#${name}' already exists in this workspace.` });
@@ -62,7 +103,6 @@ channelsRouter.post('/', requirePermission(Permissions.CHANNEL_CREATE), (req: Au
     VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
   `).run(channelId, req.tenantId!, projectId || null, name.toLowerCase(), topic || '', isPrivate ? 1 : 0, req.user!.id, now);
 
-  // If private, automatically add creator to channel_members
   if (isPrivate) {
     rawDb.prepare(`
       INSERT INTO channel_members (id, tenant_id, channel_id, user_id, created_at)
@@ -88,6 +128,7 @@ channelsRouter.post('/', requirePermission(Permissions.CHANNEL_CREATE), (req: Au
     topic,
     isPrivate,
     isDm: false,
+    unreadCount: 0,
     createdById: req.user!.id,
     createdAt: now,
   };
@@ -98,9 +139,8 @@ channelsRouter.post('/', requirePermission(Permissions.CHANNEL_CREATE), (req: Au
 
 /**
  * POST /api/v1/channels/dm
- * Create or retrieve 1-on-1 direct message conversation between two organization users.
  */
-channelsRouter.post('/dm', (req: AuthenticatedRequest, res: Response) => {
+channelsRouter.post('/dm', requirePermission(Permissions.MESSAGE_SEND), (req: AuthenticatedRequest, res: Response) => {
   const { targetUserId } = req.body;
   if (!targetUserId) {
     return res.status(400).json({ error: 'targetUserId is required' });
@@ -110,14 +150,13 @@ channelsRouter.post('/dm', (req: AuthenticatedRequest, res: Response) => {
     SELECT u.id, u.full_name, u.avatar_url, u.email
     FROM users u
     JOIN memberships m ON m.user_id = u.id
-    WHERE u.id = ? AND m.tenant_id = ?
+    WHERE u.id = ? AND m.tenant_id = ? AND u.is_active = 1 AND m.is_active = 1
   `).get(targetUserId, req.tenantId!) as any;
 
   if (!targetUser) {
     return res.status(404).json({ error: 'Target user not found in this organization' });
   }
 
-  // Check if DM channel already exists between these two users
   const existingDm = rawDb.prepare(`
     SELECT c.*
     FROM channels c
@@ -137,10 +176,9 @@ channelsRouter.post('/dm', (req: AuthenticatedRequest, res: Response) => {
     });
   }
 
-  // Create new DM channel
   const channelId = crypto.randomUUID();
   const now = new Date().toISOString();
-  const dmName = `dm-${req.user!.id.slice(0, 5)}-${targetUserId.slice(0, 5)}`;
+  const dmName = `dm-${req.user!.id.slice(0, 5)}-${targetUserId.slice(0, 5)}-${crypto.randomBytes(2).toString('hex')}`;
 
   rawDb.prepare(`
     INSERT INTO channels (id, tenant_id, name, topic, is_private, is_dm, dm_user_id, created_by_id, created_at)
@@ -172,13 +210,12 @@ channelsRouter.post('/dm', (req: AuthenticatedRequest, res: Response) => {
 /**
  * GET /api/v1/channels/:id/messages
  */
-channelsRouter.get('/:id/messages', (req: AuthenticatedRequest, res: Response) => {
+channelsRouter.get('/:id/messages', requirePermission(Permissions.CHANNEL_READ), (req: AuthenticatedRequest, res: Response) => {
   const channel = rawDb.prepare('SELECT * FROM channels WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
   if (!channel) {
     return res.status(404).json({ error: 'Channel not found' });
   }
 
-  // Private channel access check
   if (channel.is_private) {
     const isMember = rawDb.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?').get(channel.id, req.user!.id);
     if (!isMember && req.role !== 'Owner' && req.role !== 'Admin') {
@@ -186,16 +223,29 @@ channelsRouter.get('/:id/messages', (req: AuthenticatedRequest, res: Response) =
     }
   }
 
-  const messages = rawDb.prepare(`
+  const q = String(req.query.q || '').trim();
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+
+  let sql = `
     SELECT m.*,
            u.full_name as sender_name, u.avatar_url as sender_avatar, u.email as sender_email,
-           i.issue_key as linked_issue_key, i.title as linked_issue_title
+           i.issue_key as linked_issue_key, i.title as linked_issue_title, i.priority as linked_issue_priority, i.status as linked_issue_status, i.project_id as linked_issue_project_id
     FROM messages m
     JOIN users u ON u.id = m.sender_id
     LEFT JOIN issues i ON i.id = m.converted_to_issue_id
     WHERE m.channel_id = ? AND m.tenant_id = ? AND m.parent_id IS NULL
-    ORDER BY m.created_at ASC
-  `).all(req.params.id, req.tenantId!) as any[];
+  `;
+  const params: any[] = [req.params.id, req.tenantId!];
+
+  if (q) {
+    sql += ' AND m.content LIKE ?';
+    params.push(`%${q}%`);
+  }
+
+  sql += ' ORDER BY m.created_at ASC LIMIT ?';
+  params.push(limit);
+
+  const messages = rawDb.prepare(sql).all(...params) as any[];
 
   return res.json(messages.map((m) => ({
     id: m.id,
@@ -217,6 +267,10 @@ channelsRouter.get('/:id/messages', (req: AuthenticatedRequest, res: Response) =
     isEdited: Boolean(m.is_edited),
     convertedToIssueId: m.converted_to_issue_id,
     linkedIssueKey: m.linked_issue_key,
+    linkedIssueTitle: m.linked_issue_title,
+    linkedIssuePriority: m.linked_issue_priority,
+    linkedIssueStatus: m.linked_issue_status,
+    linkedIssueProjectId: m.linked_issue_project_id,
     createdAt: m.created_at,
     updatedAt: m.updated_at,
   })));
@@ -224,17 +278,26 @@ channelsRouter.get('/:id/messages', (req: AuthenticatedRequest, res: Response) =
 
 /**
  * GET /api/v1/channels/:id/messages/:messageId/replies
- * Get threaded replies for a specific message.
  */
-channelsRouter.get('/:id/messages/:messageId/replies', (req: AuthenticatedRequest, res: Response) => {
+channelsRouter.get('/:id/messages/:messageId/replies', requirePermission(Permissions.CHANNEL_READ), (req: AuthenticatedRequest, res: Response) => {
+  const channel = rawDb.prepare('SELECT * FROM channels WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
+  if (!channel) return res.status(404).json({ error: 'Channel not found' });
+
+  if (channel.is_private) {
+    const isMember = rawDb.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?').get(channel.id, req.user!.id);
+    if (!isMember && req.role !== 'Owner' && req.role !== 'Admin') {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+  }
+
   const replies = rawDb.prepare(`
     SELECT m.*,
            u.full_name as sender_name, u.avatar_url as sender_avatar, u.email as sender_email
     FROM messages m
     JOIN users u ON u.id = m.sender_id
-    WHERE m.parent_id = ? AND m.tenant_id = ?
+    WHERE m.parent_id = ? AND m.channel_id = ? AND m.tenant_id = ?
     ORDER BY m.created_at ASC
-  `).all(req.params.messageId, req.tenantId!) as any[];
+  `).all(req.params.messageId, req.params.id, req.tenantId!) as any[];
 
   return res.json(replies.map((m) => ({
     id: m.id,
@@ -278,7 +341,16 @@ channelsRouter.post('/:id/messages', requirePermission(Permissions.MESSAGE_SEND)
     }
   }
 
-  const { content, parentId, attachments } = parse.data;
+  const { content, parentId, attachments, clientMessageId } = parse.data;
+  const invalidVoice = (attachments || []).find((attachment) => {
+    if (attachment.type !== 'voice') return false;
+    const size = Number(attachment.size || 0);
+    return !attachment.url?.startsWith('data:audio/') || !attachment.mimeType?.startsWith('audio/') || !Number.isFinite(size) || size < 1 || size > 800_000;
+  });
+  if (invalidVoice) {
+    return res.status(400).json({ error: 'Voice memos must contain a valid audio file under 800 KB.' });
+  }
+
   const messageId = crypto.randomUUID();
   const now = new Date().toISOString();
   const attachmentsJson = JSON.stringify(attachments || []);
@@ -290,13 +362,59 @@ channelsRouter.post('/:id/messages', requirePermission(Permissions.MESSAGE_SEND)
     ) VALUES (?, ?, ?, ?, ?, ?, 0, '[]', 0, ?, 0, ?, ?)
   `).run(messageId, req.tenantId!, req.params.id, req.user!.id, content, parentId || null, attachmentsJson, now, now);
 
-  // If this is a threaded reply, increment parent's reply_count
   if (parentId) {
-    rawDb.prepare('UPDATE messages SET reply_count = reply_count + 1 WHERE id = ?').run(parentId);
+    rawDb.prepare('UPDATE messages SET reply_count = reply_count + 1 WHERE id = ? AND tenant_id = ?').run(parentId, req.tenantId!);
+  }
+
+  // Create @mention notifications for active tenant teammates
+  const mentionMatches = Array.from(content.matchAll(/@([a-zA-Z0-9._-]+)/g)).map((m) => m[1].toLowerCase());
+  if (mentionMatches.length > 0) {
+    const members = rawDb.prepare(`
+      SELECT u.id, u.full_name, u.email
+      FROM memberships m
+      JOIN users u ON u.id = m.user_id
+      WHERE m.tenant_id = ? AND u.is_active = 1 AND m.is_active = 1 AND u.id != ?
+    `).all(req.tenantId!, req.user!.id) as { id: string; full_name: string; email: string }[];
+
+    const actorShortName = req.user!.fullName.split(' (')[0];
+    for (const member of members) {
+      const first = member.full_name.split(' ')[0].toLowerCase();
+      const emailPrefix = member.email.split('@')[0].toLowerCase();
+      if (mentionMatches.includes(first) || mentionMatches.includes(emailPrefix)) {
+        const notifId = crypto.randomUUID();
+        const notifPayload = {
+          channelId: channel.id,
+          channelName: channel.name,
+          messageId,
+          actorName: actorShortName,
+          message: `${actorShortName} mentioned you in #${channel.name}: "${content.slice(0, 80)}"`,
+          link: `/app/chat/${channel.id}`,
+        };
+        rawDb.prepare(`
+          INSERT INTO notifications (
+            id, tenant_id, recipient_id, type, actor_id, resource_type, resource_id, payload, dedupe_key, created_at
+          ) VALUES (?, ?, ?, 'mention', ?, 'message', ?, ?, ?, ?)
+          ON CONFLICT(tenant_id, recipient_id, dedupe_key) DO NOTHING
+        `).run(notifId, req.tenantId!, member.id, req.user!.id, messageId, JSON.stringify(notifPayload), `mention:${messageId}:${member.id}`, now);
+
+        broadcastUserEvent(req.tenantId!, member.id, 'notification:new', {
+          id: notifId,
+          type: 'mention',
+          actorId: req.user!.id,
+          actorName: actorShortName,
+          resourceType: 'message',
+          resourceId: messageId,
+          payload: notifPayload,
+          readAt: null,
+          createdAt: now,
+        });
+      }
+    }
   }
 
   const messagePayload = {
     id: messageId,
+    clientMessageId,
     tenantId: req.tenantId,
     channelId: req.params.id,
     senderId: req.user!.id,
@@ -319,8 +437,66 @@ channelsRouter.post('/:id/messages', requirePermission(Permissions.MESSAGE_SEND)
 });
 
 /**
+ * PATCH /api/v1/channels/messages/:id
+ */
+channelsRouter.patch('/messages/:id', requirePermission(Permissions.MESSAGE_EDIT), (req: AuthenticatedRequest, res: Response) => {
+  const parse = EditMessageSchema.safeParse(req.body);
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Validation Error', details: parse.error.format() });
+  }
+
+  const message = rawDb.prepare('SELECT * FROM messages WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
+  if (!message) return res.status(404).json({ error: 'Message not found' });
+
+  if (message.sender_id !== req.user!.id && req.role !== 'Owner' && req.role !== 'Admin') {
+    return res.status(403).json({ error: 'Forbidden', message: 'You can only edit your own messages.' });
+  }
+
+  const now = new Date().toISOString();
+  rawDb.prepare('UPDATE messages SET content = ?, is_edited = 1, updated_at = ? WHERE id = ? AND tenant_id = ?')
+    .run(parse.data.content, now, req.params.id, req.tenantId!);
+
+  const updated = {
+    id: message.id,
+    channelId: message.channel_id,
+    content: parse.data.content,
+    isEdited: true,
+    updatedAt: now,
+  };
+
+  broadcastToChannel(message.channel_id, 'message:updated', updated);
+  return res.json(updated);
+});
+
+/**
+ * DELETE /api/v1/channels/messages/:id
+ */
+channelsRouter.delete('/messages/:id', (req: AuthenticatedRequest, res: Response) => {
+  const message = rawDb.prepare('SELECT * FROM messages WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
+  if (!message) return res.status(404).json({ error: 'Message not found' });
+
+  const isOwnerOrAdmin = can(req.role!, Permissions.MESSAGE_DELETE);
+  if (message.sender_id !== req.user!.id && !isOwnerOrAdmin) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You lack permission to delete this message.' });
+  }
+
+  rawDb.prepare('DELETE FROM messages WHERE id = ? AND tenant_id = ?').run(req.params.id, req.tenantId!);
+  if (message.parent_id) {
+    rawDb.prepare('UPDATE messages SET reply_count = MAX(0, reply_count - 1) WHERE id = ? AND tenant_id = ?')
+      .run(message.parent_id, req.tenantId!);
+  }
+
+  broadcastToChannel(message.channel_id, 'message:deleted', {
+    id: message.id,
+    channelId: message.channel_id,
+    parentId: message.parent_id,
+  });
+
+  return res.json({ deleted: true, id: message.id });
+});
+
+/**
  * POST /api/v1/channels/messages/:id/pin
- * Toggles pin status on a message.
  */
 channelsRouter.post('/messages/:id/pin', requirePermission(Permissions.MESSAGE_PIN), (req: AuthenticatedRequest, res: Response) => {
   const message = rawDb.prepare('SELECT * FROM messages WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
@@ -339,7 +515,6 @@ channelsRouter.post('/messages/:id/pin', requirePermission(Permissions.MESSAGE_P
 
 /**
  * POST /api/v1/channels/messages/:id/reactions
- * Toggles an emoji reaction on a message.
  */
 channelsRouter.post('/messages/:id/reactions', (req: AuthenticatedRequest, res: Response) => {
   const { emoji } = req.body;
@@ -380,21 +555,30 @@ channelsRouter.post('/messages/:id/reactions', (req: AuthenticatedRequest, res: 
 /**
  * GET /api/v1/channels/:id/members
  */
-channelsRouter.get('/:id/members', (req: AuthenticatedRequest, res: Response) => {
-  const members = rawDb.prepare(`
-    SELECT u.id, u.full_name as fullName, u.email, u.avatar_url as avatarUrl, m.role
-    FROM channel_members cm
-    JOIN users u ON u.id = cm.user_id
-    JOIN memberships m ON m.user_id = u.id AND m.tenant_id = cm.tenant_id
-    WHERE cm.channel_id = ? AND cm.tenant_id = ?
-  `).all(req.params.id, req.tenantId!) as any[];
+channelsRouter.get('/:id/members', requirePermission(Permissions.CHANNEL_READ), (req: AuthenticatedRequest, res: Response) => {
+  const channel = rawDb.prepare('SELECT id, is_private FROM channels WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenantId!) as any;
+  if (!channel) return res.status(404).json({ error: 'Channel not found' });
+
+  const members = channel.is_private
+    ? rawDb.prepare(`
+        SELECT u.id, u.full_name as fullName, u.email, u.avatar_url as avatarUrl, m.role
+        FROM channel_members cm
+        JOIN users u ON u.id = cm.user_id
+        JOIN memberships m ON m.user_id = u.id AND m.tenant_id = cm.tenant_id
+        WHERE cm.channel_id = ? AND cm.tenant_id = ? AND u.is_active = 1 AND m.is_active = 1
+      `).all(req.params.id, req.tenantId!)
+    : rawDb.prepare(`
+        SELECT u.id, u.full_name as fullName, u.email, u.avatar_url as avatarUrl, m.role
+        FROM memberships m
+        JOIN users u ON u.id = m.user_id
+        WHERE m.tenant_id = ? AND u.is_active = 1 AND m.is_active = 1
+      `).all(req.tenantId!);
 
   return res.json(members);
 });
 
 /**
  * POST /api/v1/channels/messages/:id/convert-to-issue
- * The Lark "Message-to-Work" Conversion Bridge!
  */
 channelsRouter.post('/messages/:id/convert-to-issue', requirePermission(Permissions.MESSAGE_CONVERT), (req: AuthenticatedRequest, res: Response) => {
   const parse = ConvertMessageToIssueSchema.safeParse(req.body);
@@ -415,32 +599,32 @@ channelsRouter.post('/messages/:id/convert-to-issue', requirePermission(Permissi
 
   const { projectId, title, description, type, priority, assigneeId, dueDate } = parse.data;
 
-  // Verify target project
-  const project = rawDb.prepare('SELECT key FROM projects WHERE id = ? AND tenant_id = ?').get(projectId, req.tenantId!) as { key: string } | undefined;
+  const project = rawDb.prepare('SELECT id, key, name FROM projects WHERE id = ? AND tenant_id = ?').get(projectId, req.tenantId!) as {
+    id: string;
+    key: string;
+    name: string;
+  } | undefined;
   if (!project) {
     return res.status(404).json({ error: 'Target project not found' });
   }
 
-  // Generate next issue key
   const countRow = rawDb.prepare('SELECT COUNT(*) as cnt FROM issues WHERE project_id = ?').get(projectId) as { cnt: number };
   const issueKey = `${project.key}-${countRow.cnt + 1}`;
-
   const issueId = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  // Create issue
   rawDb.prepare(`
     INSERT INTO issues (
-      id, tenant_id, project_id, issue_key, title, description, type, status,
+      id, tenant_id, project_id, issue_key, title, description, type, task_category, status,
       priority, assignee_id, reporter_id, due_date, labels, version, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'backlog', ?, ?, ?, ?, '["converted-from-chat"]', 1, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Development', 'todo', ?, ?, ?, ?, '["converted-from-chat"]', 1, ?, ?)
   `).run(
     issueId,
     req.tenantId!,
     projectId,
     issueKey,
     title,
-    `${description}\n\n---\n*Originating Lark Discussion*: [Message #${req.params.id}] by ${message.sender_name}`,
+    `${description}\n\n---\n*Originating Channel Discussion*: [Message #${req.params.id}] by ${message.sender_name}`,
     type,
     priority,
     assigneeId || null,
@@ -450,12 +634,10 @@ channelsRouter.post('/messages/:id/convert-to-issue', requirePermission(Permissi
     now
   );
 
-  // Update source message with reference to created issue
   rawDb.prepare('UPDATE messages SET converted_to_issue_id = ? WHERE id = ?').run(issueId, req.params.id);
 
-  // Post automated bot confirmation in the channel
   const botMessageId = crypto.randomUUID();
-  const botContent = `🤖 **Message converted to issue**: [${issueKey}] **${title}** (Priority: ${priority}, Type: ${type})`;
+  const botContent = `Created issue [${issueKey}] ${title} (Priority: ${priority}, Type: ${type})`;
   rawDb.prepare(`
     INSERT INTO messages (
       id, tenant_id, channel_id, sender_id, content, parent_id, reply_count,
@@ -481,6 +663,8 @@ channelsRouter.post('/messages/:id/convert-to-issue', requirePermission(Permissi
     sourceMessageId: req.params.id,
     issueId,
     issueKey,
+    title,
+    priority,
   });
 
   return res.status(201).json({
@@ -491,7 +675,7 @@ channelsRouter.post('/messages/:id/convert-to-issue', requirePermission(Permissi
       title,
       type,
       priority,
-      status: 'backlog',
+      status: 'todo',
       projectId,
     },
   });

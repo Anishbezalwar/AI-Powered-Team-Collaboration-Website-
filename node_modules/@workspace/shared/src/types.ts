@@ -4,6 +4,7 @@ export interface Tenant {
   id: string;
   slug: string;
   name: string;
+  plan?: string;
   createdAt: string;
 }
 
@@ -14,6 +15,7 @@ export interface User {
   avatarUrl?: string;
   isEmailVerified: boolean;
   mfaEnabled: boolean;
+  isActive?: boolean;
   createdAt: string;
 }
 
@@ -22,6 +24,7 @@ export interface Membership {
   tenantId: string;
   userId: string;
   role: SystemRole;
+  isActive?: boolean;
   createdAt: string;
 }
 
@@ -39,7 +42,7 @@ export interface Session {
 
 export type IssueType = 'epic' | 'story' | 'task' | 'bug' | 'subtask';
 export type IssuePriority = 'urgent' | 'high' | 'medium' | 'low';
-export type IssueStatus = 'backlog' | 'in_progress' | 'review' | 'done';
+export type IssueStatus = 'backlog' | 'todo' | 'in_progress' | 'review' | 'done';
 
 export interface Project {
   id: string;
@@ -48,6 +51,7 @@ export interface Project {
   name: string;
   description: string;
   leadId: string;
+  status?: 'active' | 'archived';
   createdAt: string;
 }
 
@@ -59,17 +63,47 @@ export interface Issue {
   title: string;
   description: string;
   type: IssueType;
+  taskCategory?: string;
   status: IssueStatus;
   priority: IssuePriority;
   assigneeId?: string;
   reporterId: string;
   estimatePoints?: number;
+  progress?: number;
+  startDate?: string;
   dueDate?: string;
   sprintId?: string;
   labels: string[];
   version: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AssignmentHistoryEntry {
+  id: string;
+  issueId: string;
+  fromUserId?: string | null;
+  fromUserName?: string | null;
+  toUserId?: string | null;
+  toUserName?: string | null;
+  changedBy: string;
+  changedByName?: string;
+  reason: string;
+  createdAt: string;
+}
+
+export interface AppNotification {
+  id: string;
+  tenantId: string;
+  recipientId: string;
+  type: string;
+  actorId?: string | null;
+  actorName?: string | null;
+  resourceType: string;
+  resourceId: string;
+  payload: Record<string, any>;
+  readAt?: string | null;
+  createdAt: string;
 }
 
 export type SprintStatus = 'planned' | 'active' | 'completed';
@@ -116,6 +150,7 @@ export interface Channel {
   isDm?: boolean;
   dmUserId?: string;
   dmUserName?: string;
+  unreadCount?: number;
   createdById: string;
   createdAt: string;
 }
@@ -206,7 +241,8 @@ export type BlockType =
   | 'bullet'
   | 'code'
   | 'callout'
-  | 'table';
+  | 'table'
+  | 'image';
 
 export interface DocumentBlock {
   id: string;
@@ -232,12 +268,14 @@ export interface Document {
   id: string;
   tenantId: string;
   spaceId: string;
+  parentId?: string | null;
   title: string;
   icon?: string;
   status: DocumentStatus;
   blocks: DocumentBlock[];
   versionNumber: number;
   isPrivate: boolean;
+  isFavorite?: boolean;
   linkedProjectId?: string;
   linkedIssueId?: string;
   createdById: string;

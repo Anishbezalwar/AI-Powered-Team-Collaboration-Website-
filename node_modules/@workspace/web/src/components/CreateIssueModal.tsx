@@ -1,170 +1,219 @@
-import React, { useState } from 'react';
-import { X, Plus, AlertCircle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
+import {
+  Button,
+  Combobox,
+  DatePicker,
+  Input,
+  Modal,
+  Select,
+  Textarea,
+  useToast,
+} from './ui/index.js';
 
 interface CreateIssueModalProps {
-  projectId: string;
+  open: boolean;
   onClose: () => void;
-  onCreated: () => void;
+  projects: any[];
+  defaultProjectId?: string;
+  onCreated: (issue: any) => void;
 }
 
 export const CreateIssueModal: React.FC<CreateIssueModalProps> = ({
-  projectId,
+  open,
   onClose,
+  projects,
+  defaultProjectId,
   onCreated,
 }) => {
+  const { pushToast } = useToast();
+  const [projectId, setProjectId] = useState('');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [type, setType] = useState('task');
-  const [priority, setPriority] = useState('medium');
-  const [estimatePoints, setEstimatePoints] = useState<number | ''>('');
+  const [type, setType] = useState<'story' | 'task' | 'bug' | 'epic' | 'subtask'>('task');
+  const [status, setStatus] = useState<'backlog' | 'todo' | 'in_progress' | 'review'>('todo');
+  const [priority, setPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('medium');
+  const [assigneeId, setAssigneeId] = useState('');
+  const [estimatePoints, setEstimatePoints] = useState('3');
   const [dueDate, setDueDate] = useState('');
+  const [members, setMembers] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) return;
+    setProjectId(defaultProjectId || projects[0]?.id || '');
+    setTitle('');
+    setDescription('');
+    setType('task');
+    setStatus('todo');
+    setPriority('medium');
+    setAssigneeId('');
+    setEstimatePoints('3');
+    setDueDate('');
+    setError(null);
+  }, [open, defaultProjectId, projects]);
+
+  useEffect(() => {
+    if (!open || !projectId) {
+      setMembers([]);
+      return;
+    }
+    api.issues
+      .listAssignableMembers(projectId)
+      .then((m) => setMembers(m || []))
+      .catch(() => setMembers([]));
+  }, [open, projectId]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    setError(null);
+    if (!projectId) {
+      setError('Select a project first.');
+      return;
+    }
+    if (title.trim().length < 3) {
+      setError('Title must be at least 3 characters.');
+      return;
+    }
 
     setLoading(true);
-    setError(null);
     try {
-      await api.issues.create({
+      const created = await api.issues.create({
         projectId,
         title: title.trim(),
         description: description.trim(),
         type,
+        status,
         priority,
-        estimatePoints: estimatePoints !== '' ? Number(estimatePoints) : undefined,
+        assigneeId: assigneeId || undefined,
+        estimatePoints: estimatePoints ? Number(estimatePoints) : undefined,
         dueDate: dueDate || undefined,
+        labels: [],
       });
-      onCreated();
+      pushToast({ tone: 'success', title: `Issue ${created.issue_key} created`, message: created.title });
+      onCreated(created);
       onClose();
     } catch (err: any) {
-      setError(err.message);
+      setError(err?.message || 'Unable to create issue.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="w-full max-w-lg rounded-2xl bg-[#131B2E] border border-white/10 shadow-2xl p-5 space-y-4">
-        <div className="flex items-center justify-between border-b border-white/10 pb-3">
-          <h3 className="text-sm font-bold text-white flex items-center gap-2">
-            <Plus className="w-4 h-4 text-indigo-400" />
-            Create Issue
-          </h3>
-          <button onClick={onClose} className="p-1 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white">
-            <X className="w-4 h-4" />
-          </button>
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Create Issue"
+      subtitle="Log a backlog story, engineering task, bug, or epic"
+      size="lg"
+      mobileSheet
+      footer={
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={loading}>
+            Cancel
+          </Button>
+          <Button type="submit" form="create-issue-form" variant="primary" size="sm" loading={loading}>
+            Create issue
+          </Button>
         </div>
-
+      }
+    >
+      <form id="create-issue-form" onSubmit={handleSubmit} className="space-y-4">
         {error && (
-          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{error}</span>
+          <div role="alert" className="rounded-lg border border-[#D95870]/40 bg-[#D95870]/10 px-3 py-2 text-xs text-[#F4A2B1]">
+            {error}
           </div>
         )}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <Select
+            label="Project"
+            required
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+            options={projects.map((p) => ({ value: p.id, label: `${p.key} — ${p.name}` }))}
+          />
+          <Select
+            label="Issue type"
+            value={type}
+            onChange={(e) => setType(e.target.value as any)}
+            options={[
+              { value: 'task', label: 'Task' },
+              { value: 'story', label: 'Story' },
+              { value: 'bug', label: 'Bug' },
+              { value: 'epic', label: 'Epic' },
+              { value: 'subtask', label: 'Subtask' },
+            ]}
+          />
+        </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3.5">
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">Issue Type</label>
-              <select
-                value={type}
-                onChange={(e) => setType(e.target.value)}
-                className="w-full bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-              >
-                <option value="story">Story</option>
-                <option value="task">Task</option>
-                <option value="bug">Bug</option>
-                <option value="epic">Epic</option>
-                <option value="subtask">Subtask</option>
-              </select>
-            </div>
+        <Input
+          label="Summary"
+          required
+          placeholder="Concise issue summary…"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          autoFocus
+        />
 
-            <div>
-              <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">Priority</label>
-              <select
-                value={priority}
-                onChange={(e) => setPriority(e.target.value)}
-                className="w-full bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-              >
-                <option value="urgent">Urgent</option>
-                <option value="high">High</option>
-                <option value="medium">Medium</option>
-                <option value="low">Low</option>
-              </select>
-            </div>
-          </div>
+        <Textarea
+          label="Description"
+          rows={3}
+          placeholder="Acceptance criteria, reproduction steps, or technical notes…"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+        />
 
-          <div>
-            <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">Title</label>
-            <input
-              type="text"
-              required
-              placeholder="e.g. Implement RFC 6238 TOTP Multi-Factor Authentication"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="w-full bg-white/[0.04] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-            />
-          </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+          <Select
+            label="Initial stage"
+            value={status}
+            onChange={(e) => setStatus(e.target.value as any)}
+            options={[
+              { value: 'backlog', label: 'Backlog' },
+              { value: 'todo', label: 'To Do' },
+              { value: 'in_progress', label: 'In Progress' },
+              { value: 'review', label: 'In Review' },
+            ]}
+          />
+          <Select
+            label="Priority"
+            value={priority}
+            onChange={(e) => setPriority(e.target.value as any)}
+            options={[
+              { value: 'low', label: 'Low' },
+              { value: 'medium', label: 'Medium' },
+              { value: 'high', label: 'High' },
+              { value: 'urgent', label: 'Urgent' },
+            ]}
+          />
+          <Input
+            label="Story points"
+            type="number"
+            min={0}
+            max={100}
+            value={estimatePoints}
+            onChange={(e) => setEstimatePoints(e.target.value)}
+          />
+        </div>
 
-          <div>
-            <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">Description</label>
-            <textarea
-              rows={3}
-              placeholder="Provide user story, acceptance criteria, or technical implementation notes..."
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              className="w-full bg-white/[0.04] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-            />
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">Story Points</label>
-              <input
-                type="number"
-                min="0"
-                max="100"
-                placeholder="e.g. 5"
-                value={estimatePoints}
-                onChange={(e) => setEstimatePoints(e.target.value ? Number(e.target.value) : '')}
-                className="w-full bg-white/[0.04] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-semibold uppercase text-slate-400 mb-1">Due Date</label>
-              <input
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="w-full bg-white/[0.04] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-indigo-500"
-              />
-            </div>
-          </div>
-
-          <div className="flex justify-end gap-2 pt-3 border-t border-white/10">
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-300"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={loading}
-              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white shadow-lg shadow-indigo-600/30 disabled:opacity-50"
-            >
-              {loading ? 'Creating...' : 'Create Issue'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <Combobox
+            label="Assignee (optional)"
+            placeholder="Leave unassigned or pick member…"
+            value={assigneeId}
+            onChange={setAssigneeId}
+            options={members.map((m) => ({
+              value: m.id,
+              label: m.full_name?.split(' (')[0] || m.email,
+              subtitle: m.email,
+              badge: m.role,
+            }))}
+          />
+          <DatePicker label="Due date (optional)" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+        </div>
+      </form>
+    </Modal>
   );
 };
