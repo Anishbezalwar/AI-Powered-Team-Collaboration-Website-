@@ -183,7 +183,7 @@ export const SecurityAdminView: React.FC<SecurityAdminViewProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'anix-audit-ledger.csv';
+      a.download = 'worknexus-audit-ledger.csv';
       a.click();
       URL.revokeObjectURL(url);
       pushToast({ tone: 'success', title: 'Audit CSV downloaded' });

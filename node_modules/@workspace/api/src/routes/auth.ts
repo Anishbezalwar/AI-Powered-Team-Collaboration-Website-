@@ -606,7 +606,7 @@ authRouter.patch('/preferences', requireAuth, (req: AuthenticatedRequest, res: R
  */
 authRouter.post('/mfa/setup', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { secretBase32, qrCodeDataUrl } = await generateTotpSecret(req.user!.email, 'ANIX OS');
+    const { secretBase32, qrCodeDataUrl } = await generateTotpSecret(req.user!.email, 'WorkNexus');
     rawDb.prepare('UPDATE users SET mfa_secret = ? WHERE id = ?').run(secretBase32, req.user!.id);
 
     return res.json({

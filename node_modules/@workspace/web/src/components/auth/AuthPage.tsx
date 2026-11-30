@@ -465,7 +465,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode, resetToken = '', onAut
                       {authTab === 'login' ? 'Welcome back' : 'Create workspace'}
                     </h2>
                     <p className="text-xs text-[#A0AEC0]">
-                      {authTab === 'login' ? 'Sign in to your ANIX workspace' : 'Launch a new isolated organization'}
+                      {authTab === 'login' ? 'Sign in to your WorkNexus workspace' : 'Launch a new isolated organization'}
                     </p>
                   </div>
                   <Badge tone="cyan">
@@ -603,7 +603,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ mode, resetToken = '', onAut
                         disabled={countdown > 0}
                         rightIcon={<ArrowRight className="w-4 h-4" />}
                       >
-                        {countdown > 0 ? `Retry in ${countdown}s` : 'Sign In to ANIX'}
+                        {countdown > 0 ? `Retry in ${countdown}s` : 'Sign In to WorkNexus'}
                       </Button>
                     </form>
                   </>

@@ -15,11 +15,11 @@ export const AnixMark: React.FC<{ size?: number; showWordmark?: boolean; classNa
         background: 'linear-gradient(135deg, #4F7CFF 0%, #7C63F6 100%)',
       }}
     >
-      A
+      W
     </span>
     {showWordmark && (
       <span className="font-display font-bold tracking-tight text-sm text-[var(--text-primary)] whitespace-nowrap">
-        ANIX OS
+        WorkNexus
       </span>
     )}
   </div>

@@ -108,7 +108,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               </Button>
             )}
             <Button variant="primary" size="sm" onClick={primaryCta} rightIcon={<ArrowRight className="w-3.5 h-3.5" />}>
-              {isAuthenticated ? 'Open Workspace' : 'Explore ANIX'}
+              {isAuthenticated ? 'Open Workspace' : 'Explore WorkNexus'}
             </Button>
           </div>
         </div>
@@ -129,7 +129,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           <div className="relative max-w-7xl mx-auto px-4 sm:px-6 py-16 lg:py-24 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
             <div className="lg:col-span-6 space-y-6">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-[#4F7CFF]/35 bg-[#4F7CFF]/10 text-[11px] font-semibold text-[#7EA3FF]">
-                <span>ANIX Enterprise Operating System</span>
+                <span>WorkNexus Enterprise Workspace</span>
                 <span className="text-[var(--text-muted)]">•</span>
                 <span>Multi-Tenant Workspace</span>
               </div>
@@ -146,7 +146,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               {/* 4 Required Hero CTAs */}
               <div className="flex flex-wrap items-center gap-3">
                 <Button variant="primary" size="lg" onClick={primaryCta} rightIcon={<ArrowRight className="w-4 h-4" />}>
-                  Explore ANIX
+                  Explore WorkNexus
                 </Button>
                 <Button variant="secondary" size="lg" onClick={() => setArchModalOpen(true)} leftIcon={<Github className="w-4 h-4" />}>
                   View GitHub
@@ -176,7 +176,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <span className="w-2.5 h-2.5 rounded-full bg-[#D95870]" />
                     <span className="w-2.5 h-2.5 rounded-full bg-[#D88A17]" />
                     <span className="w-2.5 h-2.5 rounded-full bg-[#17A879]" />
-                    <span className="ml-2 font-mono text-[11px] text-[var(--text-muted)]">anix.os / app / board</span>
+                    <span className="ml-2 font-mono text-[11px] text-[var(--text-muted)]">worknexus / app / board</span>
                   </div>
                   <Badge tone="success">Live</Badge>
                 </div>
@@ -385,7 +385,7 @@ npm run dev`}
       <Modal
         open={demoModalOpen}
         onClose={() => setDemoModalOpen(false)}
-        title="ANIX OS Interactive Walkthrough"
+        title="WorkNexus Interactive Walkthrough"
         subtitle="Explore core workflows before signing into the live workspace"
         size="lg"
         footer={

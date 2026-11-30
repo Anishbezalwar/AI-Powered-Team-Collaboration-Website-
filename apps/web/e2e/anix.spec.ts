@@ -11,7 +11,7 @@ const VIEWPORTS = [
   { name: 'desktop-1920', width: 1920, height: 1080 },
 ];
 
-test.describe('ANIX OS End-to-End, Accessibility & Responsive Audit', () => {
+test.describe('WorkNexus End-to-End, Accessibility & Responsive Audit', () => {
   test('Public Landing & Login pages render cleanly, pass WCAG 2.2 AA critical checks, and report Web Vitals', async ({ page }) => {
     const pageErrors: string[] = [];
     const serverErrors: string[] = [];
@@ -62,7 +62,7 @@ test.describe('ANIX OS End-to-End, Accessibility & Responsive Audit', () => {
     expect(landingSerious).toEqual([]);
 
     // Navigate to Login via Hero CTA
-    await page.getByRole('button', { name: 'Explore ANIX' }).first().click();
+    await page.getByRole('button', { name: 'Explore WorkNexus' }).first().click();
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.getByRole('heading', { name: 'Welcome back' })).toBeVisible();
 
@@ -97,7 +97,7 @@ test.describe('ANIX OS End-to-End, Accessibility & Responsive Audit', () => {
 
     await page.getByLabel(/Corporate email/i).fill('owner@acme.com');
     await page.getByLabel(/^Password/i).fill('Password12345!');
-    await page.getByRole('button', { name: /Sign In to ANIX/i }).click();
+    await page.getByRole('button', { name: /Sign In to WorkNexus/i }).click();
 
     await expect(page).toHaveURL(/\/app$/);
     await expect(page.getByRole('button', { name: 'Assign Task' }).first()).toBeVisible();
