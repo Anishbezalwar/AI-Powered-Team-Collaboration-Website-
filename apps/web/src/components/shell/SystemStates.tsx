@@ -22,8 +22,28 @@ export const ConnectionStatusBanner: React.FC<{ status: RealtimeConnectionStatus
       <span>
         {isOffline
           ? 'You appear offline. Changes cannot reach the server until connection returns.'
-          : 'Reconnecting to realtime workspace bus… missed events will synchronize automatically.'}
+          : 'Realtime updates are reconnecting. Current workspace data will refresh when the connection is restored.'}
       </span>
+    </div>
+  );
+};
+
+export const WorkspaceDataBanner: React.FC<{
+  failedAreas: string[];
+  loading: boolean;
+  onRetry: () => void;
+}> = ({ failedAreas, loading, onRetry }) => {
+  if (!failedAreas.length) return null;
+  return (
+    <div
+      role="alert"
+      className="px-4 py-2 border-b border-[#D88A17]/30 bg-[#D88A17]/10 text-[#F0BE6D] flex flex-wrap items-center justify-center gap-2 text-xs"
+    >
+      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+      <span>Could not load {failedAreas.join(', ')} from the workspace API.</span>
+      <Button variant="ghost" size="xs" onClick={onRetry} disabled={loading}>
+        {loading ? 'Retrying…' : 'Retry'}
+      </Button>
     </div>
   );
 };

@@ -74,22 +74,22 @@ export function setupRealtimeGateway(server: HttpServer): WebSocketServer {
     authClient.role = session.role;
     clients.add(authClient);
 
-    const latestRow = rawDb
-      .prepare('SELECT COALESCE(MAX(seq), 0) as latest_seq FROM realtime_events WHERE tenant_id = ?')
-      .get(session.tenant_id) as { latest_seq: number };
+    const latestSeq = db.getLatestRealtimeSeq(session.tenant_id);
+    const replayPending = Number.isFinite(lastSeqParam) && lastSeqParam > 0 && lastSeqParam < latestSeq;
 
     authClient.send(
       JSON.stringify({
         type: 'connection:ready',
         userId: session.user_id,
         tenantId: session.tenant_id,
-        latestSeq: latestRow.latest_seq,
+        latestSeq,
+        replayPending,
         serverTime: new Date().toISOString(),
       })
     );
 
-    if (Number.isFinite(lastSeqParam) && lastSeqParam > 0 && lastSeqParam < latestRow.latest_seq) {
-      replayMissedEvents(authClient, lastSeqParam);
+    if (replayPending) {
+      void replayMissedEvents(authClient, lastSeqParam, latestSeq);
     }
 
     broadcastTenantEvent(session.tenant_id, 'presence:update', {
@@ -104,7 +104,7 @@ export function setupRealtimeGateway(server: HttpServer): WebSocketServer {
         switch (payload.type) {
           case 'resume':
             if (typeof payload.lastSeq === 'number' && payload.lastSeq >= 0) {
-              replayMissedEvents(authClient, payload.lastSeq);
+              void replayMissedEvents(authClient, payload.lastSeq, db.getLatestRealtimeSeq(authClient.tenantId));
             }
             break;
 
@@ -277,36 +277,55 @@ export function setupRealtimeGateway(server: HttpServer): WebSocketServer {
   return wss;
 }
 
-function replayMissedEvents(client: AuthenticatedClient, lastSeq: number) {
+async function replayMissedEvents(client: AuthenticatedClient, lastSeq: number, throughSeq: number) {
   try {
-    const missed = db.getRealtimeEventsSince(client.tenantId, lastSeq, 100);
-    for (const ev of missed) {
-      if (ev.scope === 'user' && ev.target_id !== client.userId) continue;
-      if (ev.scope === 'channel' && ev.target_id) {
-        const ch = rawDb.prepare('SELECT is_private FROM channels WHERE id = ? AND tenant_id = ?')
-          .get(ev.target_id, client.tenantId) as { is_private: number } | undefined;
-        if (!ch) continue;
-        if (ch.is_private && client.role !== 'Owner' && client.role !== 'Admin') {
-          const isMember = rawDb.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?')
-            .get(ev.target_id, client.userId);
-          if (!isMember) continue;
+    let cursor = lastSeq;
+    while (cursor < throughSeq && client.readyState === WebSocket.OPEN) {
+      const missed = db.getRealtimeEventsSince(client.tenantId, cursor, 100, throughSeq);
+      if (!missed.length) break;
+
+      for (const ev of missed) {
+        cursor = Math.max(cursor, Number(ev.seq));
+        if (ev.scope === 'user' && ev.target_id !== client.userId) continue;
+        if (ev.scope === 'channel' && ev.target_id) {
+          const ch = rawDb.prepare('SELECT is_private FROM channels WHERE id = ? AND tenant_id = ?')
+            .get(ev.target_id, client.tenantId) as { is_private: number } | undefined;
+          if (!ch) continue;
+          if (ch.is_private && client.role !== 'Owner' && client.role !== 'Admin') {
+            const isMember = rawDb.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?')
+              .get(ev.target_id, client.userId);
+            if (!isMember) continue;
+          }
+        }
+        if (ev.scope === 'meeting') continue;
+
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(
+            JSON.stringify({
+              type: ev.event_type,
+              tenantId: ev.tenant_id,
+              channelId: ev.scope === 'channel' ? ev.target_id : undefined,
+              seq: ev.seq,
+              eventId: ev.id,
+              replayed: true,
+              data: JSON.parse(ev.payload || '{}'),
+            })
+          );
         }
       }
-      if (ev.scope === 'meeting') continue;
 
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(
-          JSON.stringify({
-            type: ev.event_type,
-            tenantId: ev.tenant_id,
-            channelId: ev.scope === 'channel' ? ev.target_id : undefined,
-            seq: ev.seq,
-            eventId: ev.id,
-            replayed: true,
-            data: JSON.parse(ev.payload || '{}'),
-          })
-        );
-      }
+      cursor = Number(missed[missed.length - 1].seq);
+      if (missed.length < 100) break;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(JSON.stringify({
+        type: 'replay:complete',
+        tenantId: client.tenantId,
+        latestSeq: throughSeq,
+        serverTime: new Date().toISOString(),
+      }));
     }
   } catch (err) {
     console.error('Failed to replay missed realtime events:', err);

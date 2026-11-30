@@ -270,7 +270,7 @@ adminRouter.get('/audit-events/export', requirePermission(Permissions.AUDIT_READ
         .map(csvCell)
         .join(','));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="anix-audit-ledger.csv"');
+    res.setHeader('Content-Disposition', 'attachment; filename="worknexus-audit-ledger.csv"');
     return res.send([header, ...rows].join('\n'));
 });
 /**

@@ -140,7 +140,13 @@ export function authMiddleware(req: AuthenticatedRequest, _res: Response, next: 
       return next();
     }
 
-    rawDb.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(now.toISOString(), result.session_id);
+    // Avoid writing the same session row for every API request. The timestamp
+    // is only operational metadata, so one refresh per minute is sufficient.
+    const lastSeenCutoff = new Date(now.getTime() - 60_000).toISOString();
+    rawDb.prepare(`
+      UPDATE sessions SET last_seen_at = ?
+      WHERE id = ? AND last_seen_at <= ?
+    `).run(now.toISOString(), result.session_id, lastSeenCutoff);
 
     req.session = {
       id: result.session_id,

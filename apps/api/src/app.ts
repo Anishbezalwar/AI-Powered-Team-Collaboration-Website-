@@ -1,8 +1,13 @@
-import 'dotenv/config';
+import './env.js';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
-import { rawDb } from './db/index.js';
+import {
+  getMongoPersistenceStatus,
+  isMongoPersistenceConfigured,
+  pingMongoPersistence,
+  rawDb,
+} from './db/index.js';
 import { isPostgresConfigured, inspectPgRlsRuntime } from './db/pg.js';
 import { authMiddleware } from './middleware/auth.js';
 import {
@@ -73,7 +78,8 @@ export function createApp() {
       status: 'ok',
       system: 'ANIX OS Enterprise API',
       version: '2.4.0',
-      databaseDriver: isPostgresConfigured() ? 'postgresql' : 'sqlite',
+      databaseDriver: isMongoPersistenceConfigured() ? 'mongodb' : isPostgresConfigured() ? 'postgresql' : 'sqlite',
+      storageMode: isMongoPersistenceConfigured() ? 'mongodb-with-sqlite-query-cache' : undefined,
       uptime: process.uptime(),
       timestamp: new Date().toISOString(),
     });
@@ -82,18 +88,21 @@ export function createApp() {
   app.get(['/ready', '/api/v1/ready'], async (_req, res) => {
     try {
       rawDb.prepare('SELECT 1 as ok').get();
+      if (isMongoPersistenceConfigured()) await pingMongoPersistence();
       const pg = isPostgresConfigured() ? await inspectPgRlsRuntime() : null;
       if (isPostgresConfigured() && !pg?.connected) {
         return res.status(503).json({ status: 'not_ready', reason: pg?.error || 'PostgreSQL unreachable' });
       }
+      const mongodb = getMongoPersistenceStatus();
       return res.json({
         status: 'ready',
         sqliteOk: true,
+        mongodb,
         postgres: pg,
         timestamp: new Date().toISOString(),
       });
     } catch (err: any) {
-      return res.status(503).json({ status: 'not_ready', reason: err?.message });
+      return res.status(503).json({ status: 'not_ready', reason: 'Configured database is unavailable.' });
     }
   });
 

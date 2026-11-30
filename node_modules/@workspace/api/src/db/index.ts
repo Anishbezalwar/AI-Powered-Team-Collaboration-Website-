@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import { sha256 } from '../crypto/auth.js';
+import { MongoMirror } from './mongoMirror.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,7 +16,43 @@ if (!fs.existsSync(DATA_DIR)) {
 
 const DB_PATH = process.env.SQLITE_DB_PATH || path.join(DATA_DIR, 'workspace.db');
 
-export const rawDb = new DatabaseSync(DB_PATH);
+const sqliteDb = new DatabaseSync(DB_PATH);
+sqliteDb.exec('PRAGMA busy_timeout = 5000;');
+let mongoMirror: MongoMirror | null = null;
+
+const isWriteStatement = (sql: string) => /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql);
+
+export const rawDb: DatabaseSync = new Proxy(sqliteDb, {
+  get(target, property) {
+    if (property === 'prepare') {
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        return new Proxy(statement, {
+          get(statementTarget, statementProperty) {
+            if (statementProperty === 'run') {
+              return (...args: any[]) => {
+                const result = statementTarget.run(...args);
+                if (isWriteStatement(sql)) mongoMirror?.scheduleFlush();
+                return result;
+              };
+            }
+            const value = Reflect.get(statementTarget, statementProperty, statementTarget);
+            return typeof value === 'function' ? value.bind(statementTarget) : value;
+          },
+        });
+      };
+    }
+    if (property === 'exec') {
+      return (sql: string) => {
+        const result = target.exec(sql);
+        if (/\b(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)) mongoMirror?.scheduleFlush();
+        return result;
+      };
+    }
+    const value = Reflect.get(target, property, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
+}) as DatabaseSync;
 
 // Initialize schema safely without destroying existing user rows
 const schemaPath = path.join(__dirname, 'schema.sql');
@@ -110,6 +147,24 @@ try {
   try { rawDb.exec('PRAGMA foreign_keys = ON;'); } catch {}
   console.error('Issues migration warning:', migErr);
 }
+
+const mongoUri = process.env.NODE_ENV === 'test' ? '' : process.env.MONGODB_URI?.trim();
+if (mongoUri) {
+  mongoMirror = new MongoMirror(sqliteDb, mongoUri, process.env.MONGODB_DB?.trim() || 'worknexus');
+  await mongoMirror.initialize();
+}
+
+export const isMongoPersistenceConfigured = () => Boolean(mongoMirror);
+export const getMongoPersistenceStatus = () => mongoMirror?.status() || {
+  enabled: false,
+  database: null,
+  connected: false,
+  pendingEvents: 0,
+  lastSyncedAt: null,
+  error: null,
+};
+export const pingMongoPersistence = async () => mongoMirror?.ping();
+export const closeMongoPersistence = async () => mongoMirror?.close();
 
 export interface AuditEventInput {
   tenantId: string;
@@ -276,14 +331,20 @@ export const db = {
     return Number(result.lastInsertRowid || 0);
   },
 
-  getRealtimeEventsSince(tenantId: string, sinceSeq: number, limit = 100) {
+  getLatestRealtimeSeq(tenantId: string): number {
+    const row = rawDb.prepare('SELECT COALESCE(MAX(seq), 0) as latest_seq FROM realtime_events WHERE tenant_id = ?')
+      .get(tenantId) as { latest_seq: number };
+    return Number(row.latest_seq || 0);
+  },
+
+  getRealtimeEventsSince(tenantId: string, sinceSeq: number, limit = 100, throughSeq = Number.MAX_SAFE_INTEGER) {
     return rawDb.prepare(`
       SELECT seq, id, tenant_id, scope, target_id, event_type, payload, created_at
       FROM realtime_events
-      WHERE tenant_id = ? AND seq > ?
+      WHERE tenant_id = ? AND seq > ? AND seq <= ?
       ORDER BY seq ASC
       LIMIT ?
-    `).all(tenantId, sinceSeq, limit) as Array<{
+    `).all(tenantId, sinceSeq, throughSeq, limit) as Array<{
       seq: number;
       id: string;
       tenant_id: string;

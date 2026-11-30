@@ -3,7 +3,7 @@ import { api } from './api.js';
 import { navigate, useAppRoute } from './router.js';
 import { realtimeBus, useRealtime } from './hooks/useRealtime.js';
 import { BreadcrumbItem, Skeleton, useToast } from './components/ui/index.js';
-import { ConnectionStatusBanner, NotFoundState } from './components/shell/SystemStates.js';
+import { ConnectionStatusBanner, NotFoundState, WorkspaceDataBanner } from './components/shell/SystemStates.js';
 import { Sidebar } from './components/shell/Sidebar.js';
 import { Header } from './components/shell/Header.js';
 import { LandingPage } from './components/public/LandingPage.js';
@@ -46,6 +46,8 @@ export const App: React.FC = () => {
 
   // Core workspace data
   const [projects, setProjects] = useState<any[]>([]);
+  const [workspaceFetchFailures, setWorkspaceFetchFailures] = useState<string[]>([]);
+  const [workspaceHydrating, setWorkspaceHydrating] = useState(false);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [unreadNotifCount, setUnreadNotifCount] = useState(0);
   const [unreadChatCount, setUnreadChatCount] = useState(0);
@@ -84,20 +86,37 @@ export const App: React.FC = () => {
   const bumpRefresh = useCallback(() => setRefreshCounter((c) => c + 1), []);
 
   const hydrateWorkspaceShell = useCallback(async (userRole: string) => {
+    setWorkspaceHydrating(true);
     try {
-      const [projRes, notifRes, chanRes, myTasksRes] = await Promise.all([
-        can(userRole, Permissions.PROJECT_READ) ? api.projects.list().catch(() => []) : Promise.resolve([]),
-        api.notifications.list('all').catch(() => ({ items: [], unreadCount: 0 })),
-        can(userRole, Permissions.CHANNEL_READ) ? api.channels.list().catch(() => []) : Promise.resolve([]),
-        can(userRole, Permissions.ISSUE_READ) ? api.issues.listMine().catch(() => []) : Promise.resolve([]),
+      const areas = ['projects', 'notifications', 'channels', 'my tasks'];
+      const results = await Promise.allSettled([
+        can(userRole, Permissions.PROJECT_READ) ? api.projects.list() : Promise.resolve([]),
+        api.notifications.list('all'),
+        can(userRole, Permissions.CHANNEL_READ) ? api.channels.list() : Promise.resolve([]),
+        can(userRole, Permissions.ISSUE_READ) ? api.issues.listMine() : Promise.resolve([]),
       ]);
+
+      const failures = results.flatMap((result, index) => {
+        if (result.status === 'fulfilled') return [];
+        console.error(`Failed to load workspace ${areas[index]}:`, result.reason);
+        return [areas[index]];
+      });
+      const valueAt = <T,>(index: number, fallback: T): T =>
+        results[index].status === 'fulfilled' ? results[index].value as T : fallback;
+      const projRes = valueAt<any[]>(0, []);
+      const notifRes = valueAt<any>(1, { items: [], unreadCount: 0 });
+      const chanRes = valueAt<any[]>(2, []);
+      const myTasksRes = valueAt<any[]>(3, []);
 
       setProjects(projRes || []);
       setNotifications(notifRes.items || []);
       setUnreadNotifCount(notifRes.unreadCount || 0);
       setUnreadChatCount((chanRes || []).reduce((acc: number, c: any) => acc + (Number(c.unreadCount) || 0), 0));
       setMyOpenTasksCount((myTasksRes || []).filter((t: any) => t.status !== 'done').length);
-    } catch {}
+      setWorkspaceFetchFailures(failures);
+    } finally {
+      setWorkspaceHydrating(false);
+    }
   }, []);
 
   const hydrateAuth = useCallback(async () => {
@@ -167,12 +186,24 @@ export const App: React.FC = () => {
     });
     const uIssue = subscribe('issue:created', () => bumpRefresh());
     const uIssueUpd = subscribe('issue:updated', () => bumpRefresh());
+    const refreshAfterConnect = (event: any) => {
+      if (event?.replayPending) return;
+      void hydrateWorkspaceShell(role);
+      bumpRefresh();
+    };
+    const uReady = subscribe('connection:ready', refreshAfterConnect);
+    const uReplay = subscribe('replay:complete', () => {
+      void hydrateWorkspaceShell(role);
+      bumpRefresh();
+    });
     return () => {
       uNotif();
       uIssue();
       uIssueUpd();
+      uReady();
+      uReplay();
     };
-  }, [user, subscribe, pushToast, bumpRefresh]);
+  }, [user, role, subscribe, pushToast, bumpRefresh, hydrateWorkspaceShell]);
 
   // Route guard enforcement
   useEffect(() => {
@@ -359,6 +390,11 @@ export const App: React.FC = () => {
 
       <div className="flex-1 flex flex-col min-w-0">
         <ConnectionStatusBanner status={realtimeStatus} />
+        <WorkspaceDataBanner
+          failedAreas={workspaceFetchFailures}
+          loading={workspaceHydrating}
+          onRetry={() => void hydrateWorkspaceShell(role)}
+        />
 
         <Header
           breadcrumbs={breadcrumbs}

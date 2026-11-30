@@ -11,8 +11,9 @@ class RealtimeBus {
   private reconnectAttempts = 0;
   private lastSeq = 0;
   private seenEventIds = new Set<string>();
+  private eventBacklog = new Map<string, any[]>();
   private outboundQueue: string[] = [];
-  public status: RealtimeConnectionStatus = navigator.onLine ? 'reconnecting' : 'offline';
+  public status: RealtimeConnectionStatus = 'offline';
 
   connect() {
     if (!navigator.onLine) {
@@ -28,35 +29,51 @@ class RealtimeBus {
       return;
     }
 
+    this.setStatus('reconnecting');
     try {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(token)}&lastSeq=${this.lastSeq}`;
+      const socketUrl = this.resolveSocketUrl();
+      socketUrl.searchParams.set('token', token);
+      socketUrl.searchParams.set('lastSeq', String(this.lastSeq));
+      const socket = new WebSocket(socketUrl.toString());
+      this.socket = socket;
 
-      this.socket = new WebSocket(wsUrl);
-
-      this.socket.onopen = () => {
+      socket.onopen = () => {
+        if (this.socket !== socket) return;
         this.reconnectAttempts = 0;
-        this.setStatus('connected');
-        while (this.outboundQueue.length && this.socket?.readyState === WebSocket.OPEN) {
-          this.socket.send(this.outboundQueue.shift()!);
+        while (this.outboundQueue.length && socket.readyState === WebSocket.OPEN) {
+          socket.send(this.outboundQueue.shift()!);
         }
-
         this.pingInterval = setInterval(() => {
-          if (this.socket?.readyState === WebSocket.OPEN) {
-            this.socket.send(JSON.stringify({ type: 'ping' }));
+          if (this.socket === socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'ping' }));
           }
         }, 20000);
       };
 
-      this.socket.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (this.socket !== socket) return;
         try {
           const payload = JSON.parse(event.data);
           if (payload.type === 'pong') return;
 
+          if (payload.type === 'connection:ready') {
+            const latestSeq = Number(payload.latestSeq) || 0;
+            if (this.lastSeq === 0) this.lastSeq = latestSeq;
+            this.emit(payload.type, payload, true);
+            if (!payload.replayPending) this.setStatus('connected');
+            return;
+          }
+
+          if (payload.type === 'replay:complete') {
+            const latestSeq = Number(payload.latestSeq) || 0;
+            if (latestSeq > this.lastSeq) this.lastSeq = latestSeq;
+            this.emit(payload.type, payload, true);
+            this.setStatus('connected');
+            return;
+          }
+
           if (typeof payload.seq === 'number' && payload.seq > this.lastSeq) {
             this.lastSeq = payload.seq;
-          } else if (typeof payload.latestSeq === 'number' && payload.latestSeq > this.lastSeq && this.lastSeq === 0) {
-            this.lastSeq = payload.latestSeq;
           }
 
           if (payload.eventId) {
@@ -68,31 +85,76 @@ class RealtimeBus {
             }
           }
 
-          this.emit(payload.type, payload.data ?? payload);
+          const replayable = payload.replayed === true || (typeof payload.seq === 'number' && payload.seq > 0);
+          this.emit(payload.type, payload.data ?? payload, replayable);
         } catch (err) {
           console.error('Failed to parse realtime payload:', err);
         }
       };
 
-      this.socket.onclose = () => {
+      socket.onclose = (event) => {
+        if (this.socket !== socket) return;
         this.cleanup();
+        this.socket = null;
+        if (event.code === 4001) {
+          localStorage.removeItem('auth_token');
+          this.setStatus('offline');
+          window.dispatchEvent(new CustomEvent('anix:session-expired'));
+          return;
+        }
+
         this.setStatus(navigator.onLine ? 'reconnecting' : 'offline');
         if (localStorage.getItem('auth_token') && navigator.onLine) {
-          const delay = Math.min(15000, 1200 * Math.pow(1.6, this.reconnectAttempts));
+          const exponentialDelay = Math.min(15000, 1200 * Math.pow(1.6, this.reconnectAttempts));
+          const jitteredDelay = exponentialDelay * (0.8 + Math.random() * 0.4);
           this.reconnectAttempts += 1;
-          this.reconnectTimer = setTimeout(() => this.connect(), delay);
+          this.reconnectTimer = setTimeout(() => this.connect(), jitteredDelay);
         }
       };
 
-      this.socket.onerror = () => {
-        this.socket?.close();
+      socket.onerror = () => {
+        if (this.socket === socket) socket.close();
       };
     } catch (err) {
       console.error('WebSocket connection error:', err);
+      this.setStatus('reconnecting');
+      this.scheduleReconnect();
     }
   }
 
+  private resolveSocketUrl() {
+    const explicitUrl = import.meta.env.VITE_WS_URL?.trim();
+    if (explicitUrl) {
+      const normalized = explicitUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+      return new URL(normalized, window.location.href);
+    }
+
+    const apiBase = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+    if (/^https?:\/\//i.test(apiBase)) {
+      const url = new URL(apiBase);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      url.pathname = '/ws';
+      url.search = '';
+      url.hash = '';
+      return url;
+    }
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return new URL(`${protocol}//${window.location.host}/ws`);
+  }
+
+  private scheduleReconnect() {
+    if (this.reconnectTimer || !navigator.onLine || !localStorage.getItem('auth_token')) return;
+    const delay = Math.min(15000, 1200 * Math.pow(1.6, this.reconnectAttempts));
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
   private setStatus(next: RealtimeConnectionStatus) {
+    if (this.status === next) return;
     this.status = next;
     this.emit('connection:status', { status: next, connected: next === 'connected' });
   }
@@ -107,29 +169,37 @@ class RealtimeBus {
   }
 
   on(event: string, callback: EventCallback) {
-    if (!this.listeners.has(event)) {
-      this.listeners.set(event, new Set());
-    }
+    if (!this.listeners.has(event)) this.listeners.set(event, new Set());
     this.listeners.get(event)!.add(callback);
-    return () => {
-      this.listeners.get(event)?.delete(callback);
-    };
-  }
 
-  emit(event: string, data: any) {
-    const callbacks = this.listeners.get(event);
-    if (callbacks) {
-      callbacks.forEach((cb) => {
-        try {
-          cb(data);
-        } catch (err) {
-          console.error(`Error in event listener for ${event}:`, err);
-        }
-      });
+    const pending = this.eventBacklog.get(event);
+    if (pending?.length) {
+      this.eventBacklog.delete(event);
+      for (const payload of pending) {
+        try { callback(payload); } catch (err) { console.error(`Error in event listener for ${event}:`, err); }
+      }
     }
+
+    return () => this.listeners.get(event)?.delete(callback);
   }
 
-  cleanup() {
+  private emit(event: string, data: any, retainIfUnobserved = false) {
+    const callbacks = this.listeners.get(event);
+    if (!callbacks?.size) {
+      if (retainIfUnobserved) {
+        const pending = this.eventBacklog.get(event) || [];
+        pending.push(data);
+        if (pending.length > 200) pending.shift();
+        this.eventBacklog.set(event, pending);
+      }
+      return;
+    }
+    callbacks.forEach((callback) => {
+      try { callback(data); } catch (err) { console.error(`Error in event listener for ${event}:`, err); }
+    });
+  }
+
+  private cleanup() {
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.pingInterval = null;
@@ -140,9 +210,16 @@ class RealtimeBus {
     this.cleanup();
     this.lastSeq = 0;
     this.seenEventIds.clear();
-    if (this.socket) {
-      this.socket.close();
-      this.socket = null;
+    this.eventBacklog.clear();
+    this.outboundQueue = [];
+    const socket = this.socket;
+    this.socket = null;
+    if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      socket.close(1000, 'Client disconnected');
     }
     this.setStatus('offline');
   }
@@ -154,17 +231,19 @@ export function useRealtime() {
   const [status, setStatus] = useState<RealtimeConnectionStatus>(realtimeBus.status);
 
   useEffect(() => {
-    realtimeBus.connect();
-    const unsub = realtimeBus.on('connection:status', (payload) => {
+    const unsubscribe = realtimeBus.on('connection:status', (payload) => {
       if (payload?.status) setStatus(payload.status);
     });
+    setStatus(realtimeBus.status);
+
     const onOnline = () => realtimeBus.connect();
     const onOffline = () => realtimeBus.disconnect();
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    realtimeBus.connect();
 
     return () => {
-      unsub();
+      unsubscribe();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };

@@ -1,3 +1,4 @@
+import '../env.js';
 import { rawDb, db } from './index.js';
 import { hashPassword, sha256 } from '../crypto/auth.js';
 
